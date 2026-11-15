@@ -101,6 +101,7 @@
 (declare-function vellum-module-place "vellum-module")
 (declare-function vellum-module-hide "vellum-module")
 (declare-function vellum-module-destroy "vellum-module")
+(declare-function vellum-module-allow "vellum-module")
 (declare-function vellum-module-eval "vellum-module")
 (declare-function vellum-module-snapshot "vellum-module")
 
@@ -108,12 +109,14 @@
   (expand-file-name "vellum-module.dylib" vellum-directory))
 
 (defun vellum--ensure-module ()
-  "Load the module, building it first if it has never been built."
+  "Load the module, building it first if it is missing or older than its source."
   (unless (featurep 'vellum-module)
     (unless (eq window-system 'ns)
       (user-error "Vellum needs a graphical Emacs on macOS"))
-    (let ((module (vellum--module-file)))
-      (unless (file-exists-p module)
+    (let ((module (vellum--module-file))
+          (source (expand-file-name "src/vellum-module.m" vellum-directory)))
+      (when (or (not (file-exists-p module))
+                (file-newer-than-file-p source module))
         (message "Vellum: building the module...")
         (let ((default-directory vellum-directory))
           (unless (zerop (call-process "make" nil "*vellum-build*" nil))
@@ -218,8 +221,14 @@ recently, else the hidden one."
                           "vellum://app/index.html"
                           (vellum--channel))
     (vellum--send view "theme" (vellum--colours))
-    (vellum--send view "load" buffer-file-name place)
+    (vellum--load view place)
     view))
+
+(defun vellum--load (view &optional place)
+  "Show the current buffer's file in VIEW, at PLACE or where it is.
+The view may read that file and no other."
+  (vellum-module-allow (vellum--view-id view) buffer-file-name)
+  (vellum--send view "load" buffer-file-name place))
 
 (defun vellum--destroy-view (view)
   (vellum-module-destroy (vellum--view-id view))
@@ -387,7 +396,11 @@ recently, else the hidden one."
                     (not (minibuffer-window-active-p (minibuffer-window))))
            (select-window window))))
       ('inverse (vellum--inverse-search .page .x .y .word))
-      ('link (browse-url .url))
+      ('link
+       ;; The module passes on only web and mail addresses; be sure of it.
+       (when (and (stringp .url)
+                  (string-match-p "\\`\\(?:https?\\|mailto\\):" .url))
+         (browse-url .url)))
       ('history
        (message (if (equal .empty "back") "No earlier place" "No later place")))
       ('outline
@@ -452,7 +465,8 @@ recently, else the hidden one."
                               (when (and (memq buffer vellum--buffers)
                                          (file-exists-p buffer-file-name))
                                 (set-visited-file-modtime)
-                                (vellum--js-all "load" buffer-file-name)))))
+                                (dolist (view (vellum--buffer-views))
+                                  (vellum--load view))))))
                         (current-buffer))))
 
 (defun vellum--watch-file ()

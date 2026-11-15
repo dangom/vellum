@@ -15,13 +15,24 @@
 int plugin_is_GPL_compatible;
 
 static NSString *const kScheme = @"vellum";
+static NSString *const kOrigin = @"vellum://app";
+
+// The viewer runs pdf.js on files that may come from anywhere, so whatever
+// runs in it is held to what it needs: its own files, and no network, no
+// eval, no plug-ins.  The policy comes with every response, the worker's too.
+static NSString *const kPolicy =
+  @"default-src 'none'; "
+  @"script-src vellum: 'wasm-unsafe-eval'; worker-src vellum:; connect-src vellum:; "
+  @"img-src vellum: data: blob:; font-src vellum: data: blob:; "
+  @"style-src vellum: 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 
 #pragma mark - Serving the viewer and the PDFs
 
 // vellum://app/<path>   a file of the viewer, under the assets directory
-// vellum://file/<path>  a PDF anywhere on disk
+// vellum://file/<path>  a PDF Emacs has allowed this view to read
 @interface VellumSchemeHandler : NSObject <WKURLSchemeHandler>
 @property (copy) NSString *assets;
+@property (strong) NSMutableSet<NSString *> *files;
 @end
 
 @implementation VellumSchemeHandler
@@ -49,7 +60,7 @@ static NSString *VellumMimeType(NSString *path) {
     path = [[self.assets stringByAppendingPathComponent:url.path] stringByStandardizingPath];
     if (![path hasPrefix:self.assets]) path = nil;
   } else if ([url.host isEqualToString:@"file"]) {
-    if ([url.path.pathExtension.lowercaseString isEqualToString:@"pdf"]) path = url.path;
+    if ([self.files containsObject:url.path.stringByStandardizingPath]) path = url.path;
   }
   NSData *data = path ? [NSData dataWithContentsOfFile:path] : nil;
   if (!data) {
@@ -61,7 +72,8 @@ static NSString *VellumMimeType(NSString *path) {
   NSDictionary *headers = @{
     @"Content-Type": VellumMimeType(path),
     @"Content-Length": [NSString stringWithFormat:@"%lu", (unsigned long)data.length],
-    @"Access-Control-Allow-Origin": @"*",
+    @"Access-Control-Allow-Origin": kOrigin,
+    @"Content-Security-Policy": kPolicy,
     @"Cache-Control": @"no-store",
   };
   NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:url
@@ -81,6 +93,7 @@ static NSString *VellumMimeType(NSString *path) {
 #pragma mark - The view
 
 @interface VellumWebView : WKWebView
+@property NSTimeInterval lastClick;   // system uptime of the last real click
 @end
 
 @implementation VellumWebView
@@ -88,6 +101,11 @@ static NSString *VellumMimeType(NSString *path) {
 - (BOOL)acceptsFirstResponder { return NO; }
 - (BOOL)becomeFirstResponder { return NO; }
 - (void)willOpenMenu:(NSMenu *)menu withEvent:(NSEvent *)event { [menu removeAllItems]; }
+// Clicks are seen here, outside the page, where no script can make them up.
+- (void)mouseUp:(NSEvent *)event {
+  self.lastClick = event.timestamp;
+  [super mouseUp:event];
+}
 @end
 
 @interface VellumView : NSObject <WKScriptMessageHandler, WKNavigationDelegate>
@@ -117,21 +135,39 @@ static NSString *VellumMimeType(NSString *path) {
   }
 }
 
+// Only the viewer itself speaks, and not in the module's name: what the
+// module alone reports (a link, a crash, a snapshot) a page cannot claim.
 - (void)userContentController:(WKUserContentController *)controller
       didReceiveScriptMessage:(WKScriptMessage *)message {
-  if ([message.body isKindOfClass:[NSDictionary class]]) [self send:message.body];
+  static NSSet *reserved;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ reserved = [NSSet setWithObjects:@"link", @"crashed", @"snapshot", nil]; });
+  if (!message.frameInfo.isMainFrame) return;
+  if (![message.frameInfo.request.URL.host isEqualToString:@"app"]) return;
+  if (![message.body isKindOfClass:[NSDictionary class]]) return;
+  id type = message.body[@"type"];
+  if (![type isKindOfClass:[NSString class]] || [reserved containsObject:type]) return;
+  [self send:message.body];
 }
 
-// The viewer is the only page this view shows; any other link is Emacs's to open.
+// The viewer is the only page this view shows.  A link out of it is Emacs's
+// to open, but only a web or mail address, and only just after a real click:
+// a page cannot send the browser anywhere by itself.
 - (void)webView:(WKWebView *)webView
     decidePolicyForNavigationAction:(WKNavigationAction *)action
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
   NSURL *url = action.request.URL;
-  if ([url.scheme isEqualToString:kScheme] || [url.scheme isEqualToString:@"about"]) {
+  NSString *scheme = url.scheme.lowercaseString;
+  if (([scheme isEqualToString:kScheme] && [url.host isEqualToString:@"app"])
+      || [url.absoluteString isEqualToString:@"about:blank"]) {
     decide(WKNavigationActionPolicyAllow);
-  } else {
+    return;
+  }
+  decide(WKNavigationActionPolicyCancel);
+  NSTimeInterval since = NSProcessInfo.processInfo.systemUptime - self.webView.lastClick;
+  if ([@[@"http", @"https", @"mailto"] containsObject:scheme] && since >= 0 && since < 2) {
+    self.webView.lastClick = 0;
     [self send:@{@"type": @"link", @"url": url.absoluteString ?: @""}];
-    decide(WKNavigationActionPolicyCancel);
   }
 }
 
@@ -215,6 +251,7 @@ static emacs_value Fcreate(emacs_env *env, ptrdiff_t nargs, emacs_value *args, v
     view.fd = fd;
     view.handler = [VellumSchemeHandler new];
     view.handler.assets = assets;
+    view.handler.files = [NSMutableSet new];
 
     WKWebViewConfiguration *config = [WKWebViewConfiguration new];
     [config setURLSchemeHandler:view.handler forURLScheme:kScheme];
@@ -289,6 +326,16 @@ static emacs_value Fdestroy(emacs_env *env, ptrdiff_t nargs, emacs_value *args, 
   }
 }
 
+// (vellum-module-allow ID FILE)
+static emacs_value Fallow(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+  @autoreleasepool {
+    VellumView *view = views[VellumString(env, args[0])];
+    if (!view) return Qnil(env);
+    [view.handler.files addObject:VellumString(env, args[1]).stringByStandardizingPath];
+    return Qt(env);
+  }
+}
+
 // (vellum-module-eval ID JAVASCRIPT)
 static emacs_value Feval(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
   @autoreleasepool {
@@ -359,6 +406,8 @@ int emacs_module_init(struct emacs_runtime *runtime) {
   VellumDefun(env, "vellum-module-hide", 1, Fhide, "Hide the web view ID.\n\n(fn ID)");
   VellumDefun(env, "vellum-module-destroy", 1, Fdestroy,
               "Destroy the web view ID.\n\n(fn ID)");
+  VellumDefun(env, "vellum-module-allow", 2, Fallow,
+              "Let the web view ID read FILE, as vellum://file/FILE.\n\n(fn ID FILE)");
   VellumDefun(env, "vellum-module-eval", 2, Feval,
               "Run JAVASCRIPT in the web view ID.\n\n(fn ID JAVASCRIPT)");
   VellumDefun(env, "vellum-module-snapshot", 2, Fsnapshot,

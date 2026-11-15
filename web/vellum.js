@@ -192,6 +192,7 @@ async function load(file, place) {
       disableRange: true,
       disableStream: true,
       disableAutoFetch: true,
+      isEvalSupported: false,   // fonts are drawn without compiling code from the PDF
     });
     doc = await task.promise;
   } catch (error) {
