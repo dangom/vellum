@@ -104,10 +104,17 @@ class Stage {
   }
 
   // Resolves when the pages now in view have been painted (or soon enough).
+  // A hidden page (its frame covered, or its buffer out of sight) paints
+  // nothing, and no one would see the swap anyway: there is nothing to wait for.
   painted(timeout = 2500) {
     const v = this.viewer;
     return new Promise((resolve) => {
       const check = () => {
+        if (document.hidden) {
+          this.bus.off('pagerendered', check);
+          resolve();
+          return true;
+        }
         const views = v._getVisiblePages().views;
         if (views.length && views.every((x) => x.view.renderingState === 3)) {
           this.bus.off('pagerendered', check);
