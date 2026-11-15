@@ -399,7 +399,8 @@ The view may read that file and no other."
       ('link
        ;; The module passes on only web and mail addresses; be sure of it.
        (when (and (stringp .url)
-                  (string-match-p "\\`\\(?:https?\\|mailto\\):" .url))
+                  (let ((case-fold-search t))
+                    (string-match-p "\\`\\(?:https?\\|mailto\\):" .url)))
          (browse-url .url)))
       ('history
        (message (if (equal .empty "back") "No earlier place" "No later place")))
