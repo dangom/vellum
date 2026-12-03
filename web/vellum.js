@@ -805,6 +805,7 @@ function selection() {
 // draws them, the region as the selection, and keeps the caret in sight.
 
 let caretState = null;     // {pos, mark}, each {page, offset}
+let caretLine = true;      // a band along the caret's line, to read by
 
 // Characters into TEXT (Emacs's count) at UTF-16 index INDEX.
 function charCount(text, index) {
@@ -835,7 +836,15 @@ function caretBox(entry, view, at) {
   }
   const [, , c, d, x, y] = chosen.transform;
   const height = chosen.height || Math.hypot(c, d);
-  return { h: x - x0 + frac * chosen.width, v: y1 - y + 0.22 * height, H: 1.1 * height };
+  // The whole line the caret is on: every item sharing its baseline.
+  let left = x, right = x + chosen.width;
+  for (const { item } of entry.items) {
+    if (!item.str.trim() || Math.abs(item.transform[5] - y) > 0.4 * height) continue;
+    left = Math.min(left, item.transform[4]);
+    right = Math.max(right, item.transform[4] + item.width);
+  }
+  return { h: x - x0 + frac * chosen.width, v: y1 - y + 0.22 * height, H: 1.1 * height,
+           line: { h: left - x0, v: y1 - y + 0.22 * height, W: right - left, H: 1.1 * height } };
 }
 
 function placeBox(element, view, box, width) {
@@ -850,15 +859,16 @@ function caretBefore(a, b) {
   return a.page < b.page || (a.page === b.page && a.offset < b.offset);
 }
 
-async function caret(pos, markPos) {
+async function caret(pos, markPos, line) {
   caretState = pos ? { pos, mark: markPos ?? null } : null;
+  if (line != null) caretLine = !!line;
   if (front.doc) await pageTextsOf(front);
   drawCaret(true);
 }
 
 // Drawn again whenever a page is, since pdf.js clears a page it repaints.
 function drawCaret(follow = false) {
-  for (const old of document.querySelectorAll('.caret, .region')) old.remove();
+  for (const old of document.querySelectorAll('.caret, .region, .caret-line')) old.remove();
   document.body.classList.toggle('caret-on', !!caretState);
   if (!caretState || !front.doc) return;
   const texts = pageTextCache.get(front.doc);
@@ -895,6 +905,12 @@ function drawCaret(follow = false) {
   bar.className = 'caret';
   placeBox(bar, view, box, '2px');
   view.div.append(bar);
+  if (caretLine && !other && box.line) {
+    const band = document.createElement('div');
+    band.className = 'caret-line';
+    placeBox(band, view, { ...box.line, h: box.line.h - 4, W: box.line.W + 8 });
+    view.div.append(band);
+  }
   if (follow) keepInSight(bar);
 }
 

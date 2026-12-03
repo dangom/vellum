@@ -31,7 +31,8 @@ Emacs keys and `C-M-v` scrolls it from the source window.
   `M-e`, `C-n`, `C-x ]`, isearch, expand-region.  `C-SPC` starts a region,
   and a stroke of the mouse makes one; `M-w` copies it with its lines
   joined, and `S` sends it to `vellum-send-function` (an agent's prompt,
-  say) saying the page it is from.  Escape takes the caret away.
+  say) saying the page it is from.  Escape takes the caret away.  A faint
+  band marks the caret's line, to read by as with a ruler.
 - **Highlights and notes.** With a region, `h` highlights it and `a` gives
   it a note; `A` lists them all, to go to, take away (`d`) or note again
   (`e`).  `C-x C-s` writes them into the PDF, where any reader shows them.

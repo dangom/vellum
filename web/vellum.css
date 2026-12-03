@@ -151,3 +151,12 @@ html, body {
   outline: 1.5px dashed rgba(200, 40, 40, 0.8);
   background: repeating-linear-gradient(135deg, transparent 0 5px, rgba(200, 40, 40, 0.12) 5px 7px);
 }
+
+/* The caret's line, to read by as a ruler is read by. */
+.caret-line {
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+  background: var(--mark);
+  border-radius: 2px;
+}

@@ -93,6 +93,10 @@ agent's prompt, will do."
 A stroke of the mouse then makes the region.  Escape takes the caret away."
   :type 'boolean)
 
+(defcustom vellum-caret-line t
+  "Whether caret mode marks the caret's line, to read by, as with a ruler."
+  :type 'boolean)
+
 (defcustom vellum-highlight-color "#ffe45c"
   "The colour of a new highlight."
   :type 'color)
@@ -143,6 +147,8 @@ A stroke of the mouse then makes the region.  Escape takes the caret away."
 (defvar-local vellum--caret-stale nil
   "Whether the buffer's text, in caret mode, is that of a file since rewritten.")
 (defvar vellum-caret-mode)
+(defvar-local vellum--caret-start nil
+  "Where point was when caret mode began, till the viewer says where to start.")
 (defvar-local vellum--unsaved 0
   "How many changes to the PDF's annotations are not yet saved.")
 (defvar-local vellum--saved-bytes nil
@@ -487,7 +493,9 @@ The view may read that file and no other."
        ;; A click in the PDF puts the caret there, in caret mode or not.
        (when (and .click (not vellum-caret-mode) vellum-click-places-caret)
          (let ((vellum--caret-placed t)) (vellum-caret-mode 1)))
-       (when vellum-caret-mode
+       ;; Where the caret starts counts only if it has not moved since.
+       (when (and vellum-caret-mode
+                  (not (and .start (not (eql (point) vellum--caret-start)))))
          (let ((pos (vellum--caret-position .pos)))
            (cond (.mark (push-mark (vellum--caret-position .mark) t t))
                  ((not .start) (deactivate-mark)))
@@ -1141,7 +1149,8 @@ QUIET, the view is not told: the caret is yet to be put somewhere."
       (unless (equal state vellum--caret-sent)
         (setq vellum--caret-sent state)
         (vellum--js "caret" (vellum--caret-spot (point))
-                    (and (region-active-p) (vellum--caret-spot (mark))))))))
+                    (and (region-active-p) (vellum--caret-spot (mark)))
+                    (if vellum-caret-line t :json-false))))))
 
 (defun vellum--prose (text)
   "TEXT as prose: lines joined, words broken at a line's end mended."
@@ -1236,6 +1245,7 @@ is from, to `vellum-send-function'.
                         er/mark-text-sentence er/mark-text-paragraph mark-page)))
         (vellum--caret-fill t)
         (add-hook 'post-command-hook #'vellum--caret-update nil t)
+        (setq vellum--caret-start (point))
         (unless vellum--caret-placed (vellum--js "caretStart")))
     (remove-hook 'post-command-hook #'vellum--caret-update t)
     (vellum--js-all "caret" nil)
