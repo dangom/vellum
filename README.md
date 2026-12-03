@@ -26,6 +26,10 @@ Emacs keys and `C-M-v` scrolls it from the source window.
   alone, as a book opens.
 - **Thumbnails.** `t` opens a column of the pages beside the document, at
   once however long it is; a click on one goes there.
+- **Dark pages.** `i` turns the page's white into the theme's background and
+  its black into the theme's foreground, keeping the hue of what is
+  coloured.  Under a light theme the pages go dark grey.  Set
+  `vellum-dark-pages` to `auto` to have them dark whenever the theme is.
 - **Splits like any buffer.** Each window showing a PDF has its own view,
   with its own place and zoom; keys go to the selected window's.
 - **A caret, moved as point is.** A click puts a caret in the text (or `v`
@@ -79,6 +83,7 @@ forward search.
 | `+` `-` `w` `f` `1` | zoom in, out; fit width; fit page; actual size |
 | `c` | trim the margins, or show them again |
 | `t` | a column of thumbnails beside the document |
+| `i` | dark pages, or pages as printed |
 | `2` | two pages side by side, or one again; `C-u 2` as a book |
 | `C-s` `C-r` | search, and again; `C-g` clears the marks |
 | `M-s o` | list the lines matching a regexp |

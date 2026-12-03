@@ -1675,8 +1675,33 @@ function theme(colours) {
   for (const [name, value] of Object.entries(colours)) style.setProperty(`--${name}`, value);
 }
 
+// Pages in the dark: white paper turns the theme's background and black ink
+// its foreground, while colours keep their hue (an inversion of lightness,
+// then a half turn of hue to undo the inversion's). One linear map, so one
+// colour matrix, which the stylesheet lays over every painted page.
+function hexRGB(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((c) => c / 255);
+}
+
+function dark(colours) {
+  document.body.classList.toggle('dark', !!colours);
+  if (!colours) return;
+  const paper = hexRGB(colours.paper), ink = hexRGB(colours.ink);
+  // The CSS hue-rotate(180deg) matrix: cos = -1, sin = 0.
+  const H = [[-0.574, 1.430, 0.144], [0.426, 0.430, 0.144], [0.426, 1.430, -0.856]];
+  // out = ink - (ink - paper) * H * in: white goes to paper, black to ink.
+  const rows = [0, 1, 2].map((c) => {
+    const k = ink[c] - paper[c];
+    return [...H[c].map((h) => -k * h), 0, ink[c]];
+  });
+  rows.push([0, 0, 0, 1, 0]);
+  document.getElementById('dark-matrix').setAttribute(
+    'values', rows.map((r) => r.map((x) => x.toFixed(4)).join(' ')).join('  '));
+}
+
 window.vellum = {
-  load, scroll, page, edge, history, zoom, goto, sync, find, findClose, outline, selection, theme,
+  load, scroll, page, edge, history, zoom, goto, sync, find, findClose, outline, selection, theme, dark,
   hints, hintsFilter, hintsClear, hintFollow, pageTexts, mark, trim, spreads,
   caret, caretStart,
   highlight, annotations, annotationRemove, annotationNote, annotationShow, saveBytes, setUser,

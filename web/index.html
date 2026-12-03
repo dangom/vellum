@@ -11,6 +11,11 @@
 <div id="notice"></div>
 <div id="preview"></div>
 <div id="thumbs"></div>
+<svg id="filters" aria-hidden="true">
+  <filter id="dark" color-interpolation-filters="sRGB">
+    <feColorMatrix id="dark-matrix" type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 1 0"/>
+  </filter>
+</svg>
 <script type="module" src="vellum.js"></script>
 </body>
 </html>

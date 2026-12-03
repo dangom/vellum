@@ -72,6 +72,16 @@
 \\<vellum-mode-map>\\[vellum-trim-margins] turns trimming on and off in a buffer."
   :type 'boolean)
 
+(defcustom vellum-dark-pages nil
+  "Whether pages are shown dark.
+Their white turns the theme's background and their black its
+foreground; colours keep their hue.  `auto' shows them dark whenever
+the theme is.
+\\<vellum-mode-map>\\[vellum-dark-pages] turns it on and off in a buffer."
+  :type '(choice (const :tag "As printed" nil)
+                 (const :tag "Dark" t)
+                 (const :tag "Dark when the theme is" auto)))
+
 (defcustom vellum-spread 'none
   "How pages are laid out: one to a row, or two side by side.
 `odd' sets them in pairs from the first page; `even' puts the first
@@ -146,6 +156,8 @@ A stroke of the mouse then makes the region.  Escape takes the caret away."
   "The text of each page, a vector, as the viewer last gave it.")
 (defvar-local vellum--trim nil
   "Whether this buffer's PDF is shown with its margins trimmed.")
+(defvar-local vellum--dark nil
+  "Whether this buffer's PDF is shown dark: nil, t, or `auto'.")
 (defvar-local vellum--thumbs nil
   "Whether this buffer's PDF shows the column of thumbnails.")
 (defvar-local vellum--spread 'none
@@ -294,6 +306,7 @@ recently, else the hidden one."
                           "vellum://app/index.html"
                           (vellum--channel))
     (vellum--send view "theme" (vellum--colours))
+    (vellum--send view "dark" (vellum--dark-colours))
     (vellum--send view "setUser" (or user-full-name ""))
     (when vellum--trim (vellum--send view "trim" t))
     (when vellum--thumbs (vellum--send view "thumbnails" t))
@@ -404,7 +417,24 @@ The view may read that file and no other."
   (dolist (buffer vellum--buffers)
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
-        (vellum--js-all "theme" (vellum--colours))))))
+        (vellum--js-all "theme" (vellum--colours))
+        (vellum--js-all "dark" (vellum--dark-colours))))))
+
+(defun vellum--dark-theme-p ()
+  (let ((paper (face-background 'default nil t)))
+    (and paper (color-defined-p paper) (color-dark-p (color-name-to-rgb paper)))))
+
+(defun vellum--dark-p ()
+  (if (eq vellum--dark 'auto) (vellum--dark-theme-p) vellum--dark))
+
+(defun vellum--dark-colours ()
+  "The colours white and black turn on a dark page; nil if pages are printed.
+They are the theme's, if it is dark; under a light theme, two greys."
+  (when (vellum--dark-p)
+    (if (vellum--dark-theme-p)
+        (let ((colours (vellum--colours)))
+          `((paper . ,(alist-get 'paper colours)) (ink . ,(alist-get 'ink colours))))
+      '((paper . "#1f1f1f") (ink . "#d4d4d4")))))
 
 
 ;;; Remembering places
@@ -660,6 +690,7 @@ The view may read that file and no other."
   "c" #'vellum-trim-margins
   "2" #'vellum-two-pages
   "t" #'vellum-thumbnails
+  "i" #'vellum-dark-pages
   "v" #'vellum-caret-mode
   "A" #'vellum-annotations
   "C-c C-a h" #'vellum-highlight
@@ -712,6 +743,7 @@ key held, goes to the TeX source of that spot.
               bookmark-make-record-function #'vellum-bookmark-make-record)
   (setq vellum--thumbs vellum-thumbnails
         vellum--trim vellum-trim-margins
+        vellum--dark vellum-dark-pages
         vellum--spread vellum-spread)
   (add-hook 'kill-buffer-hook #'vellum--stop nil t)
   (add-hook 'change-major-mode-hook #'vellum--stop nil t)
@@ -862,6 +894,15 @@ With ARG, trim if it is positive, else show them."
                        (> (prefix-numeric-value arg) 0)))
   (vellum--js-all "trim" vellum--trim)
   (message (if vellum--trim "Margins trimmed" "Margins shown")))
+
+(defun vellum-dark-pages (&optional arg)
+  "Show the pages dark, in the theme's colours; or as printed again.
+With ARG, show them dark if it is positive."
+  (interactive (list (or current-prefix-arg 'toggle)))
+  (setq vellum--dark (if (eq arg 'toggle) (not (vellum--dark-p))
+                       (> (prefix-numeric-value arg) 0)))
+  (vellum--js-all "dark" (vellum--dark-colours))
+  (message (if vellum--dark "Pages dark" "Pages as printed")))
 
 (defun vellum-thumbnails (&optional arg)
   "Show the pages small in a column beside the document, or put it away.

@@ -196,3 +196,20 @@ body.thumbs-on .stage { left: var(--thumbs-width); }
 }
 .thumb.current { box-shadow: 0 0 0 2px var(--ink); }
 .thumb.current span { color: var(--ink); font-weight: 600; }
+
+/* Pages in the dark: their paint recoloured by the matrix in #dark, which
+   vellum.js sets from the theme. The previews and thumbnails go dark too. */
+#filters { position: absolute; width: 0; height: 0; }
+body.dark .canvasWrapper canvas,
+body.dark .thumb canvas,
+body.dark #preview canvas { filter: url(#dark); }
+body.dark .pdfViewer { --page-bg-color: var(--paper); }
+body.dark #preview { background: var(--paper); }
+body.dark .thumb { background: var(--paper); }
+/* What lies over a page lightens it rather than darkening, as the inverted
+   page's own highlights do: multiplied on dark paper, it would vanish. */
+body.dark .region { mix-blend-mode: screen; opacity: 0.9; }
+body.dark .pending-highlight { filter: url(#dark); mix-blend-mode: screen; }
+body.dark .textLayer .highlight.selected {
+  background: color-mix(in srgb, var(--ink) 40%, transparent);
+}
