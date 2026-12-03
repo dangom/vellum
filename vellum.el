@@ -80,6 +80,19 @@ page alone and pairs the rest, as a book opens."
                  (const :tag "Pairs from the first page" odd)
                  (const :tag "First page alone, then pairs" even)))
 
+(defcustom vellum-send-function #'vellum-send-to-kill-ring
+  "Function the region is sent to from caret mode, as `vellum-send' does.
+It is called with BEG and END in a temporary buffer holding where the
+text is from (\"doc.pdf, p. 4:\") and, on the next line, the text, its
+lines joined.  A function made for sending a region elsewhere, such as an
+agent's prompt, will do."
+  :type 'function)
+
+(defcustom vellum-click-places-caret t
+  "Whether a click in a PDF puts a caret there, turning on caret mode.
+A stroke of the mouse then makes the region.  Escape takes the caret away."
+  :type 'boolean)
+
 (defcustom vellum-hint-characters "asdfghjkl"
   "The characters labels are made of, for following a link by keyboard."
   :type 'string)
@@ -123,6 +136,11 @@ page alone and pairs the rest, as a book opens."
   "Whether this buffer's PDF is shown with its margins trimmed.")
 (defvar-local vellum--spread 'none
   "How this buffer's PDF lays out its pages: none, odd or even.")
+(defvar-local vellum--caret-stale nil
+  "Whether the buffer's text, in caret mode, is that of a file since rewritten.")
+(defvar vellum-caret-mode)
+(defvar vellum--caret-placed nil
+  "Non-nil while caret mode is turned on by a click, which says where.")
 (defvar-local vellum--hints nil
   "The links labelled in view, as the viewer last listed them.")
 
@@ -353,7 +371,12 @@ The view may read that file and no other."
       (ink . ,(vellum--blend ink ink 0))
       (faded . ,(vellum--blend faded faded 0))
       (rule . ,(vellum--blend paper ink 0.1))
-      (mark . ,(format "rgba(%d,%d,%d,0.14)" (nth 0 rgb) (nth 1 rgb) (nth 2 rgb))))))
+      (mark . ,(format "rgba(%d,%d,%d,0.14)" (nth 0 rgb) (nth 1 rgb) (nth 2 rgb)))
+      (caret . ,(vellum--blend (or (face-background 'cursor nil t) ink)
+                               (or (face-background 'cursor nil t) ink) 0))
+      (region . ,(let ((region (face-background 'region nil t)))
+                   (if (and region (color-defined-p region)) (vellum--blend region region 0)
+                     "#b4d5fe"))))))
 
 (defun vellum--retheme (&rest _)
   (dolist (buffer vellum--buffers)
@@ -413,6 +436,7 @@ The view may read that file and no other."
        (setf (vellum--view-loaded view) t)
        (setq vellum--retries 0
              vellum--text nil
+             vellum--caret-stale vellum-caret-mode
              vellum--title (and .title (not (string-empty-p .title)) .title))
        (let ((pending (vellum--view-after-load view)))
          (setf (vellum--view-after-load view) nil)
@@ -420,6 +444,8 @@ The view may read that file and no other."
        ;; Every view reloads the file; the buffer's own business is done once.
        (when (eq view (vellum--view))
          (vellum--send view "outline")
+         ;; The text in the buffer is the old file's: ask for the new.
+         (when vellum-caret-mode (vellum--send view "pageTexts"))
          (run-hooks 'vellum-after-load-hook)))
       ('place
        (setf (vellum--view-place view) message)
@@ -439,7 +465,21 @@ The view may read that file and no other."
        ;; The module passes on only web and mail addresses; be sure of it.
        (when (stringp .url) (vellum--open-url .url)))
       ('hints (setq vellum--hints (or .links 'none)))
-      ('text (setq vellum--text (vconcat .pages)))
+      ('text
+       (setq vellum--text (vconcat .pages))
+       (when vellum-caret-mode (vellum--caret-fill)))
+      ('caret
+       ;; A click in the PDF puts the caret there, in caret mode or not.
+       (when (and .click (not vellum-caret-mode) vellum-click-places-caret)
+         (let ((vellum--caret-placed t)) (vellum-caret-mode 1)))
+       (when vellum-caret-mode
+         (let ((pos (vellum--caret-position .pos)))
+           (cond (.mark (push-mark (vellum--caret-position .mark) t t))
+                 ((not .start) (deactivate-mark)))
+           (goto-char pos)
+           (when-let* ((window (vellum--view-window view)))
+             (when (window-live-p window) (set-window-point window pos)))
+           (vellum--caret-update))))
       ('history
        (message (if (equal .empty "back") "No earlier place" "No later place")))
       ('outline
@@ -589,6 +629,7 @@ The view may read that file and no other."
   "1" #'vellum-actual-size
   "c" #'vellum-trim-margins
   "2" #'vellum-two-pages
+  "v" #'vellum-caret-mode
   "s" #'vellum-search
   "r" #'vellum-search-backward
   "o" #'imenu
@@ -1007,6 +1048,172 @@ As in isearch, an upper-case letter makes the search case-sensitive."
   :interactive nil
   (setq-local next-error-function #'vellum--occur-next-error)
   (setq truncate-lines t))
+
+
+;;; The caret
+
+;; Caret mode puts the document's text in the PDF's buffer, out of sight
+;; under the view, and lets point move in it as in any buffer: every motion
+;; Emacs has moves the caret, and the region is the selection.  After each
+;; command the viewer is told where point and mark are, as a page and a
+;; count of characters into the text of that page.
+
+(defvar-local vellum--page-starts nil
+  "Where in the buffer each page's text starts, in caret mode: a vector.")
+(defvar-local vellum--caret-sent nil)
+
+(defun vellum--caret-spot (pos)
+  "Where POS is in the document: an alist of page and offset."
+  (let* ((starts vellum--page-starts)
+         (lo 0) (hi (1- (length starts))))
+    (while (< lo hi)
+      (let ((mid (/ (+ lo hi 1) 2)))
+        (if (<= (aref starts mid) pos) (setq lo mid) (setq hi (1- mid)))))
+    (let* ((start (aref starts lo))
+           (next (and (< (1+ lo) (length starts)) (aref starts (1+ lo))))
+           (end (if next (- next 3) (point-max))))
+      ;; Past the page's last newline, at the form feed or after it (where
+      ;; C-x [ and C-x ] stop), is the start of the next page.
+      (if (and next (> pos end))
+          `((page . ,(+ 2 lo)) (offset . 0))
+        `((page . ,(1+ lo)) (offset . ,(- (min pos (max start end)) start)))))))
+
+(defun vellum--caret-position (spot)
+  "The buffer position at SPOT, an alist of page and offset."
+  (let* ((starts vellum--page-starts)
+         (page (min (max 1 (alist-get 'page spot 1)) (length starts)))
+         (start (aref starts (1- page)))
+         (end (if (< page (length starts)) (- (aref starts page) 3) (point-max))))
+    (min (+ start (max 0 (alist-get 'offset spot 0))) (max start end))))
+
+(defun vellum--caret-fill (&optional quiet)
+  "Put the document's text in the buffer, keeping point's place in it.
+QUIET, the view is not told: the caret is yet to be put somewhere."
+  (let ((here (and vellum--page-starts (vellum--caret-spot (point))))
+        (there (and vellum--page-starts (mark t) (vellum--caret-spot (mark t))))
+        (active (region-active-p))
+        (inhibit-read-only t)
+        (pages (or vellum--text (vellum--page-texts)))
+        starts)
+    (erase-buffer)
+    ;; Pages are parted by a form feed, so C-x ] and C-x [ go a page.
+    (dotimes (i (length pages))
+      (unless (zerop i) (insert "\n\f\n"))
+      (push (point) starts)
+      (insert (aref pages i)))
+    (setq vellum--page-starts (vconcat (nreverse starts))
+          vellum--caret-stale nil
+          vellum--caret-sent nil)
+    (set-buffer-modified-p nil)
+    (when there (set-mark (vellum--caret-position there)))
+    (unless active (deactivate-mark))
+    (goto-char (if here (vellum--caret-position here) (point-min)))
+    (unless quiet (vellum--caret-update))))
+
+(defun vellum--caret-update ()
+  "Tell the view in the selected window where point and the region are."
+  (when (and vellum-caret-mode vellum--page-starts (not vellum--caret-stale))
+    (let ((state (list (point) (and (region-active-p) (mark)) (selected-window))))
+      (unless (equal state vellum--caret-sent)
+        (setq vellum--caret-sent state)
+        (vellum--js "caret" (vellum--caret-spot (point))
+                    (and (region-active-p) (vellum--caret-spot (mark))))))))
+
+(defun vellum--prose (text)
+  "TEXT as prose: lines joined, words broken at a line's end mended."
+  (let* ((text (replace-regexp-in-string "\n\f\n" "\n" text))
+         (text (replace-regexp-in-string "\\([[:alpha:]]\\)-\n\\([[:lower:]]\\)" "\\1\\2" text))
+         (text (replace-regexp-in-string "[ \t]*\n[ \t]*" " " text)))
+    (string-trim text)))
+
+(defun vellum--region-text (&optional raw)
+  "The region's text: as prose, or RAW, as the PDF breaks it."
+  (unless (use-region-p) (user-error "No region"))
+  (let ((text (buffer-substring-no-properties (region-beginning) (region-end))))
+    (if raw text (vellum--prose text))))
+
+(defun vellum-caret-copy (&optional raw)
+  "Copy the region, its lines joined; with a prefix argument RAW, as it is."
+  (interactive "P")
+  (let ((text (vellum--region-text raw)))
+    (kill-new text)
+    (deactivate-mark)
+    (message "Copied: %s" (truncate-string-to-width (string-replace "\n" " " text) 60 nil nil t))))
+
+(defun vellum-send-to-kill-ring (beg end)
+  "Copy the text from BEG to END, the default `vellum-send-function'."
+  (kill-new (buffer-substring-no-properties beg end))
+  (message "Copied, with where it is from"))
+
+(defun vellum-send (&optional raw)
+  "Send the region to `vellum-send-function', saying where it is from.
+With a prefix argument RAW, its lines as the PDF breaks them."
+  (interactive "P")
+  (let* ((text (vellum--region-text raw))
+         (where (format "%s, p. %d:" (or vellum--title (file-name-nondirectory buffer-file-name))
+                        (alist-get 'page (vellum--caret-spot (region-beginning))))))
+    (deactivate-mark)
+    (with-temp-buffer
+      (insert where "\n" text)
+      (funcall vellum-send-function (point-min) (point-max)))))
+
+(defvar-keymap vellum-caret-mode-map
+  :doc "Keys for the caret: Emacs's own motions move it."
+  "<remap> <next-line>" #'next-line
+  "<remap> <previous-line>" #'previous-line
+  "<remap> <forward-char>" #'forward-char
+  "<remap> <backward-char>" #'backward-char
+  "<remap> <beginning-of-buffer>" #'beginning-of-buffer
+  "<remap> <end-of-buffer>" #'end-of-buffer
+  "<remap> <isearch-forward>" #'isearch-forward
+  "<remap> <isearch-backward>" #'isearch-backward
+  "<remap> <keyboard-quit>" #'keyboard-quit
+  "<remap> <kill-ring-save>" #'vellum-caret-copy
+  "<remap> <copy-region-as-kill>" #'vellum-caret-copy
+  "<remap> <ns-copy-including-secondary>" #'vellum-caret-copy
+  "<remap> <kill-region>" #'vellum-caret-copy
+  "S" #'vellum-send
+  "v" #'vellum-caret-mode
+  "<escape>" #'vellum-caret-mode)
+
+(define-minor-mode vellum-caret-mode
+  "Move a caret through the PDF's text with Emacs's own motions.
+The document's text is in the buffer while this is on, and point is the
+caret: \\[forward-word], \\[forward-sentence], \\[next-line], isearch and the rest move it,
+\\[set-mark-command] starts a region, and the view shows both.  A click puts the caret
+there; a stroke of the mouse makes the region.
+
+\\<vellum-caret-mode-map>\\[vellum-caret-copy] copies the region as prose, its lines joined (with a
+prefix argument, as the PDF breaks them); \\[vellum-send] sends it, saying where it
+is from, to `vellum-send-function'.
+
+\\{vellum-caret-mode-map}"
+  :lighter " Caret"
+  (unless (derived-mode-p 'vellum-mode)
+    (setq vellum-caret-mode nil)
+    (user-error "Caret mode is for a PDF in Vellum mode"))
+  (if vellum-caret-mode
+      (progn
+        (setq cursor-type nil)
+        (setq vellum--page-starts nil)
+        ;; The text is prose: sentences end at one space, and expand-region
+        ;; (if there is one) grows by words, brackets, sentences and pages.
+        (setq-local sentence-end-double-space nil)
+        (when (require 'text-mode-expansions nil t)
+          (setq-local er/try-expand-list
+                      '(er/mark-word er/mark-symbol er/mark-inside-quotes er/mark-outside-quotes
+                        er/mark-inside-pairs er/mark-outside-pairs er/mark-url er/mark-email
+                        er/mark-text-sentence er/mark-text-paragraph mark-page)))
+        (vellum--caret-fill t)
+        (add-hook 'post-command-hook #'vellum--caret-update nil t)
+        (unless vellum--caret-placed (vellum--js "caretStart")))
+    (remove-hook 'post-command-hook #'vellum--caret-update t)
+    (vellum--js-all "caret" nil)
+    (let ((inhibit-read-only t)) (erase-buffer))
+    (set-buffer-modified-p nil)
+    (setq vellum--page-starts nil
+          vellum--caret-sent nil)
+    (deactivate-mark)))
 
 
 ;;; Places to come back to: bookmarks, registers, Org links

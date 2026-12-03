@@ -7,6 +7,8 @@
   --faded: #666666;
   --rule: #e2e2e2;
   --mark: rgba(0, 0, 0, 0.14);
+  --caret: #000000;
+  --region: #b4d5fe;
 }
 
 html, body {
@@ -113,3 +115,23 @@ html, body {
   white-space: nowrap;
 }
 .hint .typed { opacity: 0.45; }
+
+/* Caret mode: the caret and the region, in the colours Emacs draws them. */
+.caret, .region {
+  position: absolute;
+  pointer-events: none;
+}
+.caret {
+  z-index: 7;
+  margin-left: -1px;
+  background: var(--caret);
+  animation: caret-blink 1.1s steps(1) infinite;
+}
+@keyframes caret-blink { 50% { opacity: 0.25; } }
+.region {
+  z-index: 4;
+  background: var(--region);
+  opacity: 0.45;
+  mix-blend-mode: multiply;
+  border-radius: 1px;
+}

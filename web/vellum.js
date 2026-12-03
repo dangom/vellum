@@ -725,6 +725,7 @@ function pageTextsOf(stage) {
         }
         pages.push({ text, items });
       }
+      found.done = pages;
       return pages;
     })();
     pageTextCache.set(doc, found);
@@ -752,13 +753,9 @@ function unitIndex(text, count) {
 // Show characters START to END (Emacs's count) of page PAGE's text, as
 // a SyncTeX line is shown.  Within an item, letters are taken to be of
 // equal width: near enough to mark a word.
-async function mark(page, start, end) {
-  if (!front.doc) return;
-  const pages = await pageTextsOf(front);
-  const entry = pages[page - 1];
-  const view = front.viewer.getPageView(page - 1);
-  if (!entry || !view) return;
-  const from = unitIndex(entry.text, start), to = unitIndex(entry.text, end);
+// The boxes, in SyncTeX's terms, over units FROM to TO of a page's text
+// ENTRY, shown in VIEW.  A box reaches below the baseline, for descenders.
+function textBoxes(page, entry, view, from, to) {
   const [x0, , , y1] = fullBox(view.pdfPage) ?? view.viewport.viewBox;
   const boxes = [];
   for (const { start: s, item } of entry.items) {
@@ -768,10 +765,19 @@ async function mark(page, start, end) {
     const height = item.height || Math.hypot(c, d);
     const a = (Math.max(from, s) - s) / item.str.length;
     const b = (Math.min(to, e) - s) / item.str.length;
-    // The band reaches below the baseline, for the descenders.
     boxes.push({ page, h: x - x0 + a * item.width, v: y1 - y + 0.22 * height,
                  W: (b - a) * item.width, H: 1.1 * height });
   }
+  return boxes;
+}
+
+async function mark(page, start, end) {
+  if (!front.doc) return;
+  const pages = await pageTextsOf(front);
+  const entry = pages[page - 1];
+  const view = front.viewer.getPageView(page - 1);
+  if (!entry || !view) return;
+  const boxes = textBoxes(page, entry, view, unitIndex(entry.text, start), unitIndex(entry.text, end));
   if (!boxes.length) return;
   remember();
   sync(boxes, false);
@@ -779,6 +785,201 @@ async function mark(page, start, end) {
 
 function selection() {
   post('selection', { text: String(getSelection()) });
+}
+
+
+// --- The caret -------------------------------------------------------------------
+
+// In caret mode the PDF's buffer holds the document's text and point is a
+// caret in it: Emacs moves it, and says where it is and where the mark is
+// (a page and a count of characters into that page's text).  The viewer
+// draws them, the region as the selection, and keeps the caret in sight.
+
+let caretState = null;     // {pos, mark}, each {page, offset}
+
+// Characters into TEXT (Emacs's count) at UTF-16 index INDEX.
+function charCount(text, index) {
+  let n = 0;
+  for (let i = 0; i < index && i < text.length; n++) {
+    const code = text.charCodeAt(i);
+    i += code >= 0xd800 && code < 0xdc00 ? 2 : 1;
+  }
+  return n;
+}
+
+// Where the caret stands before unit AT of a page's text: {h, v, H} as a
+// SyncTeX box has them.  At a line's end it follows the last letter.
+function caretBox(entry, view, at) {
+  const [x0, , , y1] = fullBox(view.pdfPage) ?? view.viewport.viewBox;
+  let chosen = null, frac = 0;
+  for (const { start, item } of entry.items) {
+    if (!item.str.length) continue;
+    if (at >= start && at < start + item.str.length) {
+      chosen = item; frac = (at - start) / item.str.length; break;
+    }
+    if (start + item.str.length <= at) { chosen = item; frac = 1; }
+    else break;
+  }
+  if (!chosen) {
+    chosen = entry.items.find((x) => x.item.str.length)?.item;
+    if (!chosen) return null;
+  }
+  const [, , c, d, x, y] = chosen.transform;
+  const height = chosen.height || Math.hypot(c, d);
+  return { h: x - x0 + frac * chosen.width, v: y1 - y + 0.22 * height, H: 1.1 * height };
+}
+
+function placeBox(element, view, box, width) {
+  const f = frameOf(view);
+  element.style.left = `${((box.h - f.dx) / f.width) * 100}%`;
+  element.style.top = `${((box.v - box.H - f.dy) / f.height) * 100}%`;
+  element.style.width = width ?? `${(box.W / f.width) * 100}%`;
+  element.style.height = `${(box.H / f.height) * 100}%`;
+}
+
+function caretBefore(a, b) {
+  return a.page < b.page || (a.page === b.page && a.offset < b.offset);
+}
+
+async function caret(pos, markPos) {
+  caretState = pos ? { pos, mark: markPos ?? null } : null;
+  if (front.doc) await pageTextsOf(front);
+  drawCaret(true);
+}
+
+// Drawn again whenever a page is, since pdf.js clears a page it repaints.
+function drawCaret(follow = false) {
+  for (const old of document.querySelectorAll('.caret, .region')) old.remove();
+  document.body.classList.toggle('caret-on', !!caretState);
+  if (!caretState || !front.doc) return;
+  const texts = pageTextCache.get(front.doc);
+  if (!texts?.done) return;
+  const pages = texts.done;
+  const v = front.viewer;
+  const { pos, mark: other } = caretState;
+
+  if (other && (other.page !== pos.page || other.offset !== pos.offset)) {
+    const [a, b] = caretBefore(other, pos) ? [other, pos] : [pos, other];
+    // Only the pages in view or near it: a region may run on for a book.
+    const near = new Set(v._getVisiblePages().views.map((x) => x.id));
+    for (let page = a.page; page <= b.page; page++) {
+      const entry = pages[page - 1];
+      const view = v.getPageView(page - 1);
+      if (!entry || !view || (!near.has(page) && page !== a.page && page !== b.page)) continue;
+      const from = page === a.page ? unitIndex(entry.text, a.offset) : 0;
+      const to = page === b.page ? unitIndex(entry.text, b.offset) : entry.text.length;
+      for (const box of textBoxes(page, entry, view, from, to)) {
+        const band = document.createElement('div');
+        band.className = 'region';
+        placeBox(band, view, box);
+        view.div.append(band);
+      }
+    }
+  }
+
+  const entry = pages[pos.page - 1];
+  const view = v.getPageView(pos.page - 1);
+  if (!entry || !view) return;
+  const box = caretBox(entry, view, unitIndex(entry.text, pos.offset));
+  if (!box) return;
+  const bar = document.createElement('div');
+  bar.className = 'caret';
+  placeBox(bar, view, box, '2px');
+  view.div.append(bar);
+  if (follow) keepInSight(bar);
+}
+
+// Scroll as Emacs does with point: as little as will show it, with a margin.
+function keepInSight(element) {
+  const c = front.container;
+  const r = element.getBoundingClientRect(), box = c.getBoundingClientRect();
+  const margin = Math.min(80, c.clientHeight * 0.2);
+  if (r.top < box.top + margin) c.scrollTop -= box.top + margin - r.top;
+  else if (r.bottom > box.bottom - margin) c.scrollTop += r.bottom - (box.bottom - margin);
+  const side = Math.min(40, c.clientWidth * 0.1);
+  if (r.left < box.left + side) c.scrollLeft -= box.left + side - r.left;
+  else if (r.right > box.right - side) c.scrollLeft += r.right - (box.right - side);
+}
+
+for (const stage of [front, back]) {
+  stage.bus.on('pagerendered', () => { if (stage === front && caretState) drawCaret(); });
+}
+
+// The character a point on a page is at: {page, offset}, or null.
+function offsetAt(point) {
+  const texts = pageTextCache.get(front.doc)?.done;
+  const entry = texts?.[point.page - 1];
+  if (!entry) return null;
+  let best = null;
+  for (const { start, item } of entry.items) {
+    if (!item.str.length) continue;
+    const [, , c, d, x, y] = item.transform;
+    const view = front.viewer.getPageView(point.page - 1);
+    const [x0, , , y1] = fullBox(view.pdfPage) ?? view.viewport.viewBox;
+    const height = item.height || Math.hypot(c, d);
+    const left = x - x0, right = left + item.width, base = y1 - y;
+    const dy = point.y < base - height ? base - height - point.y : point.y > base + 0.3 * height ? point.y - base - 0.3 * height : 0;
+    const dx = point.x < left ? left - point.x : point.x > right ? point.x - right : 0;
+    const score = dy * 1000 + dx;
+    if (!best || score < best.score) {
+      const frac = item.width ? Math.min(1, Math.max(0, (point.x - left) / item.width)) : 0;
+      best = { score, unit: start + Math.round(frac * item.str.length) };
+    }
+  }
+  return best && { page: point.page, offset: charCount(entry.text, best.unit) };
+}
+
+// A click puts the caret there, starting caret mode if need be; a stroke
+// of the mouse becomes the region.  A click on a link only follows it.
+document.addEventListener('mouseup', async (e) => {
+  if (e.button !== 0 || e.metaKey || e.detail > 1 || !front.doc) return;
+  if (e.target.closest?.('.linkAnnotation, #preview')) return;
+  const at = (x, y) => {
+    const target = document.elementFromPoint(x, y);
+    return target ? pagePoint({ target, clientX: x, clientY: y }) : null;
+  };
+  // Where the stroke began and ended, read before anything can change it.
+  const sel = getSelection();
+  let a = null, b = null;
+  if (sel.rangeCount && !sel.isCollapsed) {
+    const rects = sel.getRangeAt(0).getClientRects();
+    const first = rects[0], last = rects[rects.length - 1];
+    a = first && at(first.left + 1, first.top + first.height / 2);
+    b = last && at(last.right - 1, last.top + last.height / 2);
+    sel.removeAllRanges();
+  } else {
+    b = pagePoint(e);
+  }
+  if (!b) return;
+  await pageTextsOf(front);
+  const pos = offsetAt(b);
+  const start = a && offsetAt(a);
+  if (pos) post('caret', { pos, mark: start ?? undefined, click: true });
+});
+
+// Where the caret starts: the first line wholly in view.
+async function caretStart() {
+  if (!front.doc) return;
+  const pages = await pageTextsOf(front);
+  const c = front.container;
+  const v = front.viewer;
+  for (const { id } of v._getVisiblePages().views) {
+    const entry = pages[id - 1];
+    const view = v.getPageView(id - 1);
+    if (!entry || !view) continue;
+    const f = frameOf(view);
+    for (const { start, item } of entry.items) {
+      if (!item.str.trim()) continue;
+      const [x0, , , y1] = fullBox(view.pdfPage) ?? view.viewport.viewBox;
+      const top = y1 - item.transform[5] - (item.height || 10) - f.dy;
+      const y = view.div.offsetTop + (top / f.height) * view.div.clientHeight;
+      if (y >= c.scrollTop) {
+        post('caret', { pos: { page: id, offset: charCount(entry.text, start) }, start: true });
+        return;
+      }
+    }
+  }
+  post('caret', { pos: { page: v.currentPageNumber, offset: 0 }, start: true });
 }
 
 
@@ -1004,6 +1205,7 @@ function theme(colours) {
 window.vellum = {
   load, scroll, page, edge, history, zoom, goto, sync, find, findClose, outline, selection, theme,
   hints, hintsFilter, hintsClear, hintFollow, pageTexts, mark, trim, spreads,
+  caret, caretStart,
   place: (p) => { front.place = p; reportPlace(); },
   // A place kept in a bookmark or a register: a jump, at the zoom of now.
   jump: (p) => { remember(); front.place = { ...p, scale: null }; reportPlace(); },

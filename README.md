@@ -26,6 +26,12 @@ Emacs keys and `C-M-v` scrolls it from the source window.
   alone, as a book opens.
 - **Splits like any buffer.** Each window showing a PDF has its own view,
   with its own place and zoom; keys go to the selected window's.
+- **A caret, moved as point is.** A click puts a caret in the text (or `v`
+  does, at the top of the view), and Emacs's own motions move it: `M-f`,
+  `M-e`, `C-n`, `C-x ]`, isearch, expand-region.  `C-SPC` starts a region,
+  and a stroke of the mouse makes one; `M-w` copies it with its lines
+  joined, and `S` sends it to `vellum-send-function` (an agent's prompt,
+  say) saying the page it is from.  Escape takes the caret away.
 - **Places to come back to.** `C-x r m` bookmarks the place, `m` keeps it in
   a register for `'` (or `C-x r j`) to go back to, and `org-store-link` makes
   a `vellum:` link to the page.
@@ -71,6 +77,8 @@ forward search.
 | `o` | outline |
 | `F` | follow a link by its label |
 | `l` `B` `N` | back after a link or a jump; back; forward again |
+| `v` | a caret in the text, moved with Emacs's motions; `Escape` ends it |
+| `S` | with a caret: send the region, saying where it is from |
 | `m` `'` | keep the place in a register; go to a register |
 | `M-w` | copy the selection |
 | `g` | reload |
