@@ -653,6 +653,79 @@ document.addEventListener('gesturestart', hidePreview);
 document.addEventListener('mouseleave', hidePreview);
 
 
+// --- Following links by keyboard -------------------------------------------------
+
+// Each link in view gets a label drawn over it; Emacs reads the label from
+// the keyboard and says which to follow.  A web address goes back to Emacs
+// to open: the viewer never sends the browser anywhere itself.
+
+let hinted = [];   // [{label, anchor, badge}]
+
+// As many single letters as can be had, then pairs, and so on; no label
+// begins another.
+function labels(count, alphabet) {
+  const out = [''];
+  let used = 0;
+  while (out.length - used < count || out.length === 1) {
+    const stem = out[used++];
+    for (const ch of alphabet) out.push(stem + ch);
+  }
+  return out.slice(used, used + count);
+}
+
+function hints(alphabet) {
+  hintsClear();
+  const c = front.container.getBoundingClientRect();
+  const found = [];
+  for (const anchor of front.container.querySelectorAll('.linkAnnotation > a[href]')) {
+    const r = anchor.getBoundingClientRect();
+    if (!r.width || r.bottom < c.top || r.top > c.bottom || r.right < c.left || r.left > c.right) continue;
+    const href = anchor.getAttribute('href');
+    const url = href.startsWith('#') ? null : anchor.href;
+    if (url && !/^(https?|mailto):/i.test(url)) continue;
+    found.push({ anchor, url, top: r.top, left: r.left });
+  }
+  found.sort((a, b) => (Math.abs(a.top - b.top) > 4 ? a.top - b.top : a.left - b.left));
+  const names = labels(found.length, alphabet || 'asdfghjkl');
+  hinted = found.map((link, i) => {
+    const badge = document.createElement('div');
+    badge.className = 'hint';
+    badge.textContent = names[i];
+    const section = link.anchor.parentElement;
+    badge.style.left = section.style.left;
+    badge.style.top = section.style.top;
+    section.parentElement.append(badge);
+    return { label: names[i], anchor: link.anchor, badge, url: link.url };
+  });
+  post('hints', { links: hinted.map(({ label, url }) => ({ label, url })) });
+}
+
+// Show only the labels that start with PREFIX, the typed part set apart.
+function hintsFilter(prefix) {
+  for (const h of hinted) {
+    const on = h.label.startsWith(prefix);
+    h.badge.hidden = !on;
+    if (on) {
+      const typed = document.createElement('span');
+      typed.className = 'typed';
+      typed.textContent = prefix;
+      h.badge.replaceChildren(typed, h.label.slice(prefix.length));
+    }
+  }
+}
+
+function hintsClear() {
+  for (const h of hinted) h.badge.remove();
+  hinted = [];
+}
+
+function hintFollow(label) {
+  const h = hinted.find((x) => x.label === label);
+  hintsClear();
+  if (h && !h.url) h.anchor.click();
+}
+
+
 // --- Paper ---------------------------------------------------------------------
 
 function theme(colours) {
@@ -662,6 +735,7 @@ function theme(colours) {
 
 window.vellum = {
   load, scroll, page, edge, history, zoom, goto, sync, find, findClose, outline, selection, theme,
+  hints, hintsFilter, hintsClear, hintFollow,
   place: (p) => { front.place = p; reportPlace(); },
 };
 

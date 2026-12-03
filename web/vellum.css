@@ -97,3 +97,19 @@ html, body {
 }
 #preview.shown { display: block; }
 #preview canvas { display: block; }
+
+/* A link's label, for following it from the keyboard. */
+.hint {
+  position: absolute;
+  z-index: 6;
+  transform: translate(-30%, -70%);
+  padding: 0 3px;
+  border-radius: 3px;
+  font: bold 11px/1.35 ui-monospace, Menlo, monospace;
+  color: var(--paper);
+  background: var(--ink);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  pointer-events: none;
+  white-space: nowrap;
+}
+.hint .typed { opacity: 0.45; }

@@ -67,6 +67,10 @@
   "Function returning the PDF built from the current source buffer."
   :type 'function)
 
+(defcustom vellum-hint-characters "asdfghjkl"
+  "The characters labels are made of, for following a link by keyboard."
+  :type 'string)
+
 (defvar vellum-after-load-hook nil
   "Run in a PDF's buffer each time the viewer has shown the file anew.")
 
@@ -96,6 +100,8 @@
 (defvar-local vellum--retries 0)
 (defvar-local vellum--outline nil)
 (defvar-local vellum--query nil)
+(defvar-local vellum--hints nil
+  "The links labelled in view, as the viewer last listed them.")
 
 (declare-function vellum-module-create "vellum-module")
 (declare-function vellum-module-place "vellum-module")
@@ -398,10 +404,8 @@ The view may read that file and no other."
       ('inverse (vellum--inverse-search .page .x .y .word))
       ('link
        ;; The module passes on only web and mail addresses; be sure of it.
-       (when (and (stringp .url)
-                  (let ((case-fold-search t))
-                    (string-match-p "\\`\\(?:https?\\|mailto\\):" .url)))
-         (browse-url .url)))
+       (when (stringp .url) (vellum--open-url .url)))
+      ('hints (setq vellum--hints (or .links 'none)))
       ('history
        (message (if (equal .empty "back") "No earlier place" "No later place")))
       ('outline
@@ -548,6 +552,7 @@ The view may read that file and no other."
   "s" #'vellum-search
   "r" #'vellum-search-backward
   "o" #'imenu
+  "F" #'vellum-follow-link
   "l" #'vellum-back
   "B" #'vellum-back
   "N" #'vellum-forward
@@ -671,6 +676,49 @@ key held, goes to the TeX source of that spot.
   "Go forward again to where `vellum-back' left."
   (interactive)
   (vellum--js "history" 1))
+
+(defun vellum--open-url (url)
+  "Open URL with `browse-url', if it is a web or mail address."
+  (if (let ((case-fold-search t))
+        (string-match-p "\\`\\(?:https?\\|mailto\\):" url))
+      (browse-url url)
+    (message "Vellum: not following %s" url)))
+
+(defun vellum-follow-link ()
+  "Follow a link in view, chosen by the label drawn over it."
+  (interactive)
+  (let ((view (vellum--view)))
+    (unless view (user-error "No view"))
+    (setq vellum--hints nil)
+    (vellum--send view "hints" vellum-hint-characters)
+    (with-timeout (2 (user-error "The viewer did not answer"))
+      (while (not vellum--hints)
+        (accept-process-output (vellum--channel) 0.05)))
+    (unwind-protect
+        (let ((links (if (eq vellum--hints 'none) nil vellum--hints))
+              (typed ""))
+          (unless links (user-error "No links in view"))
+          (while (let ((matches (cl-remove-if-not
+                                 (lambda (link) (string-prefix-p typed (alist-get 'label link)))
+                                 links)))
+                   (cond
+                    ((null matches) (setq typed (substring typed 0 -1)) t)
+                    ((and (null (cdr matches))
+                          (equal typed (alist-get 'label (car matches))))
+                     (let ((url (alist-get 'url (car matches))))
+                       (vellum--send view "hintFollow" typed)
+                       (setq links nil)
+                       (when url (vellum--open-url url)))
+                     nil)
+                    (t t)))
+            (vellum--send view "hintsFilter" typed)
+            (let ((key (read-key (format "Link: %s" typed))))
+              (cond ((memq key '(?\C-g escape ?\C-\[)) (keyboard-quit))
+                    ((memq key '(?\d backspace))
+                     (setq typed (if (string-empty-p typed) typed (substring typed 0 -1))))
+                    ((and (characterp key) (seq-contains-p vellum-hint-characters key))
+                     (setq typed (concat typed (string key))))))))
+      (vellum--send view "hintsClear"))))
 
 (defun vellum-zoom-in () "Enlarge the PDF." (interactive) (vellum--js "zoom" "in"))
 (defun vellum-zoom-out () "Shrink the PDF." (interactive) (vellum--js "zoom" "out"))

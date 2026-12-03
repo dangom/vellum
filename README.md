@@ -14,7 +14,8 @@ Emacs keys and `C-M-v` scrolls it from the source window.
   new one is prepared out of sight and swapped in at the same place and zoom.
 - **Links.** A click follows a link: a reference, a citation, an entry in the
   table of contents.  Resting the pointer on one shows where it leads, so a
-  figure or a reference can be checked without going there. `l` goes back to where you were; a web address opens
+  figure or a reference can be checked without going there.  `F` labels the
+  links in view, to follow one from the keyboard. `l` goes back to where you were; a web address opens
   with `browse-url`, even one that is only plain text in the PDF.
 - **Search, outline, copy.** `C-s`, `imenu` (the PDF's table of contents), and
   `M-w` on a mouse selection.
@@ -57,6 +58,7 @@ forward search.
 | `+` `-` `w` `f` `1` | zoom in, out; fit width; fit page; actual size |
 | `C-s` `C-r` | search, and again; `C-g` clears the marks |
 | `o` | outline |
+| `F` | follow a link by its label |
 | `l` `B` `N` | back after a link or a jump; back; forward again |
 | `M-w` | copy the selection |
 | `g` | reload |
