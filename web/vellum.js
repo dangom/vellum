@@ -244,6 +244,15 @@ async function load(file, place) {
   currentFile = file;
   say('');
 
+  // New highlights not yet saved stay with a rebuilt file; once saved, the
+  // file has them.  What was to be taken away was the old file's.
+  if (annotationsSaved || !again) pending = [];
+  annotationsSaved = false;
+  removed = [];
+  for (const p of pending) storageOf(front).setValue(p.key, p.value);
+  drawAnnotations();
+  if (again) reportUnsaved();
+
   const meta = await doc.getMetadata().catch(() => null);
   post('loaded', { file, pages: doc.numPages, title: meta?.info?.Title || '', again: !!again });
   reportPlace();
@@ -983,6 +992,284 @@ async function caretStart() {
 }
 
 
+// --- Highlights and notes ------------------------------------------------------
+
+// A highlight is made from a stretch of the text (the region in caret mode)
+// and may carry a note.  Until the file is saved it is kept in the
+// document's annotation storage, where pdf.js writes it into the PDF when
+// asked for the bytes, and drawn over the page; after, the PDF draws it.
+// Removing an annotation the file already has is kept there the same way.
+
+const EDITOR = 'pdfjs_internal_editor_vellum';
+const HIGHLIGHT = pdfjsLib.AnnotationEditorType.HIGHLIGHT;
+let pending = [];     // [{key, page, boxes, value, text}] new, not yet saved
+let removed = [];     // [{key, id, page}] the file's, to go when saved
+let annotationSerial = 0;
+let annotationsSaved = false;   // the file is being rewritten with them
+
+function storageOf(stage) {
+  return stage.doc?.annotationStorage;
+}
+
+// Lines of BOXES (SyncTeX's terms) made one box each, so a highlight's
+// outline has no overlaps for the even-odd fill to leave empty.
+function mergeLines(boxes) {
+  const lines = [];
+  for (const b of boxes) {
+    const line = lines.find((l) => Math.abs(l.v - b.v) < 0.5 * Math.min(l.H, b.H));
+    if (line) {
+      const left = Math.min(line.h, b.h), right = Math.max(line.h + line.W, b.h + b.W);
+      line.h = left; line.W = right - left; line.H = Math.max(line.H, b.H);
+    } else lines.push({ ...b });
+  }
+  return lines;
+}
+
+// The annotation value pdf.js saves for a highlight over BOXES on PAGE.
+function highlightValue(page, boxes, color, note) {
+  const view = front.viewer.getPageView(page - 1);
+  const [fx0, , , fy1] = fullBox(view.pdfPage) ?? view.viewport.viewBox;
+  const quadPoints = [], outlines = [];
+  let rect = null;
+  for (const b of boxes) {
+    const x0 = fx0 + b.h, x1 = x0 + b.W, y0 = fy1 - b.v, y1 = y0 + b.H;
+    quadPoints.push(x0, y1, x1, y1, x0, y0, x1, y0);
+    outlines.push([x0, y0, x0, y1, x1, y1, x1, y0]);
+    rect = rect ? [Math.min(rect[0], x0), Math.min(rect[1], y0), Math.max(rect[2], x1), Math.max(rect[3], y1)]
+      : [x0, y0, x1, y1];
+  }
+  const value = {
+    annotationType: HIGHLIGHT, pageIndex: page - 1, color, opacity: 1, thickness: 12,
+    quadPoints: new Float32Array(quadPoints), outlines, rect, rotation: 0,
+    structTreeParentId: null, user: userName, date: new Date(),
+  };
+  if (note) value.popup = popupFor(rect, note);
+  return value;
+}
+
+// A note's popup, beside the highlight's right edge; readers want a box.
+function popupFor(rect, note) {
+  return { contents: note, deleted: false,
+           rect: [rect[2] + 4, rect[3] - 60, rect[2] + 184, rect[3]] };
+}
+
+let userName = '';
+
+// Highlight from FROM to TO ({page, offset} each, Emacs's count), with a
+// NOTE if given: one highlight to a page.
+async function highlight(from, to, color, note) {
+  if (!front.doc) return;
+  const pages = await pageTextsOf(front);
+  const [a, b] = caretBefore(to, from) ? [to, from] : [from, to];
+  for (let page = a.page; page <= b.page; page++) {
+    const entry = pages[page - 1];
+    const view = front.viewer.getPageView(page - 1);
+    if (!entry || !view) continue;
+    const start = page === a.page ? unitIndex(entry.text, a.offset) : 0;
+    const end = page === b.page ? unitIndex(entry.text, b.offset) : entry.text.length;
+    const boxes = mergeLines(textBoxes(page, entry, view, start, end));
+    if (!boxes.length) continue;
+    const key = `${EDITOR}_${++annotationSerial}`;
+    const value = highlightValue(page, boxes, color, page === a.page ? note : null);
+    storageOf(front).setValue(key, value);
+    pending.push({ key, page, boxes, value, text: entry.text.slice(start, end) });
+  }
+  drawAnnotations();
+  reportUnsaved();
+}
+
+function reportUnsaved() {
+  post('unsaved', { count: pending.length + removed.length });
+}
+
+// The covered text of an annotation the file has: the items under its quads.
+function coveredText(entry, view, quads) {
+  if (!entry || !quads) return '';
+  const [fx0, , , fy1] = fullBox(view.pdfPage) ?? view.viewport.viewBox;
+  const rects = [];
+  for (let i = 0; i + 7 < quads.length; i += 8) {
+    const xs = [quads[i], quads[i + 2], quads[i + 4], quads[i + 6]];
+    const ys = [quads[i + 1], quads[i + 3], quads[i + 5], quads[i + 7]];
+    rects.push([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]);
+  }
+  let out = '';
+  for (const { item } of entry.items) {
+    if (!item.str) continue;
+    const [, , , , x, y] = item.transform;
+    const height = item.height || 10;
+    const n = item.str.length;
+    let piece = '';
+    for (let k = 0; k < n; k++) {
+      const cx = x + ((k + 0.5) / n) * item.width, cy = y + 0.35 * height;
+      if (rects.some((r) => cx >= r[0] && cx <= r[2] && cy >= r[1] && cy <= r[3])) piece += item.str[k];
+    }
+    if (piece) out += (out && !out.endsWith(' ') ? ' ' : '') + piece;
+  }
+  return out.trim();
+}
+
+const KINDS = new Set(['Highlight', 'Underline', 'StrikeOut', 'Squiggly', 'Text', 'FreeText', 'Ink', 'Square', 'Circle']);
+
+// Every annotation, the file's and the new, for Emacs to list.
+async function annotations() {
+  if (!front.doc) return;
+  const pages = await pageTextsOf(front);
+  const list = [];
+  for (let n = 1; n <= front.doc.numPages; n++) {
+    const pdfPage = await front.doc.getPage(n);
+    const view = front.viewer.getPageView(n - 1);
+    for (const a of await annotationsOf(pdfPage)) {
+      if (!KINDS.has(a.subtype)) continue;
+      list.push({
+        id: a.id, page: n, kind: a.subtype,
+        text: coveredText(pages[n - 1], view, a.quadPoints),
+        note: a.contentsObj?.str || '',
+        removed: removed.some((r) => r.id === a.id),
+        top: a.rect ? (fullBox(pdfPage)[3] - a.rect[3]) : 0,
+      });
+    }
+    for (const p of pending.filter((x) => x.page === n)) {
+      list.push({ id: p.key, page: n, kind: 'Highlight', text: p.text.replace(/\s+/g, ' ').trim(),
+                  note: p.value.popup?.contents || '', unsaved: true, top: p.boxes[0].v - p.boxes[0].H });
+    }
+  }
+  list.sort((a, b) => a.page - b.page || a.top - b.top);
+  post('annotations', { items: list });
+}
+
+// Take away the annotation ID: a new one is forgotten, one the file has is
+// marked to go when the file is saved.
+async function annotationRemove(id) {
+  const i = pending.findIndex((p) => p.key === id);
+  if (i >= 0) {
+    storageOf(front).remove(id);
+    pending.splice(i, 1);
+  } else if (!removed.some((r) => r.id === id)) {
+    for (let n = 1; n <= front.doc.numPages; n++) {
+      const a = (await annotationsOf(await front.doc.getPage(n))).find((x) => x.id === id);
+      if (!a) continue;
+      const key = `${EDITOR}_${++annotationSerial}`;
+      storageOf(front).setValue(key, { id, deleted: true, pageIndex: n - 1, popupRef: a.popupRef ?? null });
+      removed.push({ key, id, page: n, rect: a.rect });
+      break;
+    }
+  }
+  drawAnnotations();
+  reportUnsaved();
+}
+
+// Give the new highlight ID the note NOTE.  One the file has is taken away
+// and made again, with its place and colour, carrying the note.
+async function annotationNote(id, note) {
+  const p = pending.find((x) => x.key === id);
+  if (p) {
+    if (note) p.value.popup = popupFor(p.value.rect, note);
+    else delete p.value.popup;
+    storageOf(front).setValue(p.key, { ...p.value });
+  } else {
+    for (let n = 1; n <= front.doc.numPages; n++) {
+      const pdfPage = await front.doc.getPage(n);
+      const a = (await annotationsOf(pdfPage)).find((x) => x.id === id);
+      if (!a) continue;
+      if (a.subtype !== 'Highlight' || !a.quadPoints) {
+        post('error', { message: 'Only a highlight takes a note here' });
+        return;
+      }
+      await annotationRemove(id);
+      const [fx0, , , fy1] = fullBox(pdfPage);
+      const boxes = [];
+      for (let i = 0; i + 7 < a.quadPoints.length; i += 8) {
+        const q = a.quadPoints;
+        const x0 = Math.min(q[i], q[i + 4]), x1 = Math.max(q[i + 2], q[i + 6]);
+        const y0 = Math.min(q[i + 5], q[i + 7]), y1 = Math.max(q[i + 1], q[i + 3]);
+        boxes.push({ page: n, h: x0 - fx0, v: fy1 - y0, W: x1 - x0, H: y1 - y0 });
+      }
+      const color = a.color ? Array.from(a.color) : [255, 235, 59];
+      const key = `${EDITOR}_${++annotationSerial}`;
+      const value = highlightValue(n, boxes, color, note);
+      storageOf(front).setValue(key, value);
+      const pages = await pageTextsOf(front);
+      pending.push({ key, page: n, boxes, value,
+                     text: coveredText(pages[n - 1], front.viewer.getPageView(n - 1), a.quadPoints) });
+      break;
+    }
+  }
+  drawAnnotations();
+  reportUnsaved();
+}
+
+// Show the annotation ID: bring it into view and flash it.
+async function annotationShow(id) {
+  const p = pending.find((x) => x.key === id);
+  if (p) { remember(); sync(p.boxes, false); return; }
+  for (let n = 1; n <= front.doc.numPages; n++) {
+    const pdfPage = await front.doc.getPage(n);
+    const a = (await annotationsOf(pdfPage)).find((x) => x.id === id);
+    if (!a?.rect) continue;
+    const [fx0, , , fy1] = fullBox(pdfPage);
+    const [x0, y0, x1, y1] = a.rect;
+    remember();
+    sync([{ page: n, h: x0 - fx0, v: fy1 - y0, W: x1 - x0, H: y1 - y0 }], false);
+    return;
+  }
+}
+
+// New highlights over their pages, and a mark on those to be taken away;
+// drawn again whenever a page is.
+function drawAnnotations() {
+  for (const old of document.querySelectorAll('.pending-highlight, .pending-removal')) old.remove();
+  const v = front.viewer;
+  if (!v.pagesCount) return;
+  for (const p of pending) {
+    const view = v.getPageView(p.page - 1);
+    if (!view) continue;
+    const [r, g, b] = p.value.color;
+    for (const box of p.boxes) {
+      const band = document.createElement('div');
+      band.className = 'pending-highlight';
+      band.style.background = `rgb(${r}, ${g}, ${b})`;
+      if (p.value.popup?.contents) band.title = p.value.popup.contents;
+      placeBox(band, view, box);
+      view.div.append(band);
+    }
+  }
+  for (const r of removed) {
+    const view = v.getPageView(r.page - 1);
+    if (!view || !r.rect) continue;
+    const [fx0, , , fy1] = fullBox(view.pdfPage) ?? view.viewport.viewBox;
+    const [x0, y0, x1, y1] = r.rect;
+    const mark = document.createElement('div');
+    mark.className = 'pending-removal';
+    placeBox(mark, view, { h: x0 - fx0, v: fy1 - y0, W: x1 - x0, H: y1 - y0 });
+    view.div.append(mark);
+  }
+}
+
+for (const stage of [front, back]) {
+  stage.bus.on('pagerendered', () => {
+    if (stage === front && (pending.length || removed.length)) drawAnnotations();
+  });
+}
+
+// The PDF with its annotations as they now are, for Emacs to write.
+async function saveBytes() {
+  if (!front.doc) return;
+  try {
+    const bytes = await front.doc.saveDocument();
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    annotationsSaved = true;
+    post('saved', { data: btoa(binary) });
+  } catch (error) {
+    post('saved', { error: String(error.message ?? error) });
+  }
+}
+
+function setUser(name) { userName = name || ''; }
+
+
 // --- Previews ------------------------------------------------------------------
 
 // A link within the PDF shows where it leads while the pointer rests on it:
@@ -1206,6 +1493,7 @@ window.vellum = {
   load, scroll, page, edge, history, zoom, goto, sync, find, findClose, outline, selection, theme,
   hints, hintsFilter, hintsClear, hintFollow, pageTexts, mark, trim, spreads,
   caret, caretStart,
+  highlight, annotations, annotationRemove, annotationNote, annotationShow, saveBytes, setUser,
   place: (p) => { front.place = p; reportPlace(); },
   // A place kept in a bookmark or a register: a jump, at the zoom of now.
   jump: (p) => { remember(); front.place = { ...p, scale: null }; reportPlace(); },

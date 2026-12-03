@@ -135,3 +135,19 @@ html, body {
   mix-blend-mode: multiply;
   border-radius: 1px;
 }
+
+/* Highlights made but not yet saved into the file, and annotations the
+   file has that are to go when it is saved. */
+.pending-highlight {
+  position: absolute;
+  z-index: 3;
+  pointer-events: none;
+  mix-blend-mode: multiply;
+}
+.pending-removal {
+  position: absolute;
+  z-index: 3;
+  pointer-events: none;
+  outline: 1.5px dashed rgba(200, 40, 40, 0.8);
+  background: repeating-linear-gradient(135deg, transparent 0 5px, rgba(200, 40, 40, 0.12) 5px 7px);
+}

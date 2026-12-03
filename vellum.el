@@ -93,6 +93,10 @@ agent's prompt, will do."
 A stroke of the mouse then makes the region.  Escape takes the caret away."
   :type 'boolean)
 
+(defcustom vellum-highlight-color "#ffe45c"
+  "The colour of a new highlight."
+  :type 'color)
+
 (defcustom vellum-hint-characters "asdfghjkl"
   "The characters labels are made of, for following a link by keyboard."
   :type 'string)
@@ -139,6 +143,10 @@ A stroke of the mouse then makes the region.  Escape takes the caret away."
 (defvar-local vellum--caret-stale nil
   "Whether the buffer's text, in caret mode, is that of a file since rewritten.")
 (defvar vellum-caret-mode)
+(defvar-local vellum--unsaved 0
+  "How many changes to the PDF's annotations are not yet saved.")
+(defvar-local vellum--saved-bytes nil
+  "The PDF as the viewer last wrote it out, base64, or an error.")
 (defvar vellum--caret-placed nil
   "Non-nil while caret mode is turned on by a click, which says where.")
 (defvar-local vellum--hints nil
@@ -274,6 +282,7 @@ recently, else the hidden one."
                           "vellum://app/index.html"
                           (vellum--channel))
     (vellum--send view "theme" (vellum--colours))
+    (vellum--send view "setUser" (or user-full-name ""))
     (when vellum--trim (vellum--send view "trim" t))
     (unless (eq vellum--spread 'none) (vellum--send view "spreads" vellum--spread))
     (vellum--load view place)
@@ -465,6 +474,12 @@ The view may read that file and no other."
        ;; The module passes on only web and mail addresses; be sure of it.
        (when (stringp .url) (vellum--open-url .url)))
       ('hints (setq vellum--hints (or .links 'none)))
+      ('unsaved
+       (setq vellum--unsaved (or .count 0))
+       (set-buffer-modified-p (> vellum--unsaved 0))
+       (vellum--annotations-refresh-soon))
+      ('annotations (vellum--annotations-show .items))
+      ('saved (setq vellum--saved-bytes (or .data (list 'error .error))))
       ('text
        (setq vellum--text (vconcat .pages))
        (when vellum-caret-mode (vellum--caret-fill)))
@@ -630,6 +645,10 @@ The view may read that file and no other."
   "c" #'vellum-trim-margins
   "2" #'vellum-two-pages
   "v" #'vellum-caret-mode
+  "A" #'vellum-annotations
+  "C-c C-a h" #'vellum-highlight
+  "C-c C-a a" #'vellum-annotate
+  "C-c C-a l" #'vellum-annotations
   "s" #'vellum-search
   "r" #'vellum-search-backward
   "o" #'imenu
@@ -663,6 +682,10 @@ key held, goes to the TeX source of that spot.
         cursor-type nil
         truncate-lines t
         mode-line-position '((:eval (vellum--mode-line))))
+  ;; The buffer's text, when it has any, is the caret's copy of the PDF's:
+  ;; nothing to auto-save, or to lock the file for.
+  (auto-save-mode -1)
+  (setq-local create-lockfiles nil)
   (setq-local revert-buffer-function #'vellum-revert
               buffer-stale-function (lambda (&rest _) nil)
               left-margin-width 0
@@ -675,7 +698,8 @@ key held, goes to the TeX source of that spot.
         vellum--spread vellum-spread)
   (add-hook 'kill-buffer-hook #'vellum--stop nil t)
   (add-hook 'change-major-mode-hook #'vellum--stop nil t)
-  (add-hook 'write-contents-functions #'always nil t)
+  ;; Saving writes the PDF with its annotations, never the buffer's text.
+  (add-hook 'write-contents-functions #'vellum--write nil t)
   (add-hook 'kill-emacs-hook #'vellum--save-places)
   (vellum--start)
   (vellum--watch-file))
@@ -1104,7 +1128,7 @@ QUIET, the view is not told: the caret is yet to be put somewhere."
     (setq vellum--page-starts (vconcat (nreverse starts))
           vellum--caret-stale nil
           vellum--caret-sent nil)
-    (set-buffer-modified-p nil)
+    (set-buffer-modified-p (> vellum--unsaved 0))
     (when there (set-mark (vellum--caret-position there)))
     (unless active (deactivate-mark))
     (goto-char (if here (vellum--caret-position here) (point-min)))
@@ -1173,7 +1197,13 @@ With a prefix argument RAW, its lines as the PDF breaks them."
   "<remap> <ns-copy-including-secondary>" #'vellum-caret-copy
   "<remap> <kill-region>" #'vellum-caret-copy
   "S" #'vellum-send
+  "h" #'vellum-highlight
+  "a" #'vellum-annotate
   "v" #'vellum-caret-mode
+  "A" #'vellum-annotations
+  "C-c C-a h" #'vellum-highlight
+  "C-c C-a a" #'vellum-annotate
+  "C-c C-a l" #'vellum-annotations
   "<escape>" #'vellum-caret-mode)
 
 (define-minor-mode vellum-caret-mode
@@ -1210,10 +1240,166 @@ is from, to `vellum-send-function'.
     (remove-hook 'post-command-hook #'vellum--caret-update t)
     (vellum--js-all "caret" nil)
     (let ((inhibit-read-only t)) (erase-buffer))
-    (set-buffer-modified-p nil)
+    (set-buffer-modified-p (> vellum--unsaved 0))
     (setq vellum--page-starts nil
           vellum--caret-sent nil)
     (deactivate-mark)))
+
+
+;;; Highlights and notes
+
+;; A highlight is made from the region in caret mode, and may carry a note.
+;; It is drawn at once and written into the PDF when the buffer is saved
+;; (C-x C-s), as any reader of PDFs would show it; till then the buffer is
+;; modified.  A PDF rewritten by its compiler keeps the highlights not yet
+;; saved, but one saved is lost with the next build: they are for reading.
+
+(defun vellum--colour-bytes (colour)
+  (mapcar (lambda (c) (round (* 255 c))) (color-name-to-rgb colour)))
+
+(defun vellum-highlight (&optional note)
+  "Highlight the region in the PDF; with NOTE, give it that note."
+  (interactive)
+  (unless (and vellum-caret-mode (use-region-p))
+    (user-error "Mark some text first: v for a caret, or a stroke of the mouse"))
+  (vellum--js "highlight" (vellum--caret-spot (region-beginning))
+              (vellum--caret-spot (region-end))
+              (vellum--colour-bytes vellum-highlight-color)
+              (and note (not (string-empty-p note)) note))
+  (deactivate-mark))
+
+(defun vellum-annotate (note)
+  "Highlight the region in the PDF with a NOTE, read from the minibuffer."
+  (interactive
+   (progn (unless (and vellum-caret-mode (use-region-p))
+            (user-error "Mark some text first: v for a caret, or a stroke of the mouse"))
+          (list (read-string "Note: "))))
+  (vellum-highlight note))
+
+(defun vellum--write ()
+  "Write the PDF with its annotations as they now are.
+For `write-contents-functions'."
+  (when (> vellum--unsaved 0)
+    (let ((view (vellum--view)))
+      (setq vellum--saved-bytes nil)
+      (vellum--send view "saveBytes")
+      (vellum--wait-for 'vellum--saved-bytes "the PDF" 120)
+      (when (consp vellum--saved-bytes)
+        (error "Vellum: the PDF could not be written: %s" (cadr vellum--saved-bytes)))
+      (let ((bytes (base64-decode-string vellum--saved-bytes)))
+        (setq vellum--saved-bytes nil)
+        ;; A backup of the file as it was, the first time.
+        (unless buffer-backed-up
+          (let ((backup-by-copying t)) (ignore-errors (backup-buffer))))
+        (let ((coding-system-for-write 'no-conversion)
+              (write-region-inhibit-fsync nil))
+          (write-region bytes nil buffer-file-name nil 'quiet))
+        (setq vellum--unsaved 0)
+        (set-visited-file-modtime)
+        (message "Wrote %s" buffer-file-name))))
+  ;; The buffer's own text is never written.
+  t)
+
+;; The list of annotations
+
+(defvar-local vellum--annotations-source nil)
+
+(defun vellum-annotations ()
+  "List the PDF's highlights and notes."
+  (interactive)
+  (vellum--js "annotations"))
+
+(defun vellum--annotations-buffer (&optional source)
+  (get-buffer-create (format "*Vellum annotations: %s*" (buffer-name source))))
+
+(defun vellum--annotations-refresh-soon ()
+  "Bring the list of annotations up to date, if it is shown."
+  (when (get-buffer-window (vellum--annotations-buffer) 'visible)
+    (vellum--js "annotations")))
+
+(defun vellum--annotations-show (items)
+  (let ((source (current-buffer))
+        (buffer (vellum--annotations-buffer)))
+    (with-current-buffer buffer
+      (vellum-annotations-mode)
+      (setq vellum--annotations-source source
+            tabulated-list-entries
+            (mapcar (lambda (item)
+                      (let-alist item
+                        (list .id
+                              (vector (format "%d" .page)
+                                      (propertize (concat .kind (cond (.unsaved "*") (.removed " -") (t "")))
+                                                  'face (cond (.removed 'shadow) (.unsaved 'warning) (t 'default)))
+                                      (string-replace "\n" " " (or .text ""))
+                                      (string-replace "\n" " " (or .note ""))))))
+                    items))
+      (tabulated-list-print t))
+    (display-buffer buffer '(nil (inhibit-same-window . t)))))
+
+(defun vellum--annotation-call (function &rest args)
+  "Call the viewer's FUNCTION for the annotation at point, with ARGS."
+  (let ((id (tabulated-list-get-id)))
+    (unless id (user-error "No annotation here"))
+    (with-current-buffer vellum--annotations-source
+      (apply #'vellum--js function id args))))
+
+(defun vellum-annotations-show ()
+  "Show the annotation at point in the PDF."
+  (interactive)
+  (vellum--annotation-call "annotationShow"))
+
+(defun vellum-annotations-goto ()
+  "Show the annotation at point in the PDF, and go there."
+  (interactive)
+  (vellum-annotations-show)
+  (pop-to-buffer vellum--annotations-source))
+
+(defun vellum-annotations-remove ()
+  "Take away the annotation at point (when the PDF is next saved)."
+  (interactive)
+  (vellum--annotation-call "annotationRemove"))
+
+(defun vellum-annotations-edit ()
+  "Give the highlight at point a new note."
+  (interactive)
+  (let ((entry (tabulated-list-get-entry)))
+    (vellum--annotation-call "annotationNote"
+                             (read-string "Note: " (and entry (aref entry 3))))))
+
+(defun vellum-annotations-refresh ()
+  "List the annotations again."
+  (interactive)
+  (with-current-buffer vellum--annotations-source (vellum--js "annotations")))
+
+(defun vellum-annotations-save ()
+  "Save the PDF with its annotations."
+  (interactive)
+  (with-current-buffer vellum--annotations-source (save-buffer)))
+
+(defvar-keymap vellum-annotations-mode-map
+  :doc "Keys for the list of a PDF's annotations."
+  "RET" #'vellum-annotations-goto
+  "C-o" #'vellum-annotations-show
+  "SPC" #'vellum-annotations-show
+  "d" #'vellum-annotations-remove
+  "k" #'vellum-annotations-remove
+  "e" #'vellum-annotations-edit
+  "g" #'vellum-annotations-refresh
+  "C-x C-s" #'vellum-annotations-save)
+
+(define-derived-mode vellum-annotations-mode tabulated-list-mode "Vellum-Annotations"
+  "The highlights and notes of a PDF.
+A star marks one not yet saved into the file, a dash one to be taken
+away when it is.  \\[vellum-annotations-save] saves the PDF.
+
+\\{vellum-annotations-mode-map}"
+  :interactive nil
+  (setq tabulated-list-format [("Page" 5 (lambda (a b) (< (string-to-number (aref (cadr a) 0))
+                                                           (string-to-number (aref (cadr b) 0))))
+                                 :right-align t)
+                               ("Kind" 11 t) ("Text" 50 nil) ("Note" 0 nil)]
+        tabulated-list-padding 1)
+  (tabulated-list-init-header))
 
 
 ;;; Places to come back to: bookmarks, registers, Org links
