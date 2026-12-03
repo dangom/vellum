@@ -178,7 +178,6 @@ let defaultScale = 'page-width';
 async function load(file, place) {
   const serial = ++loadSerial;
   const again = file === currentFile && front.doc;
-  const keep = place ?? (again ? front.place : null);
   let doc;
   try {
     const task = pdfjsLib.getDocument({
@@ -205,6 +204,20 @@ async function load(file, place) {
   }
   if (serial !== loadSerial) { doc.loadingTask.destroy(); return; }
 
+  // A rebuild is shown at once with the cut it had; whether the cut still
+  // fits is looked at after.
+  let recheck = false;
+  if (trimming) {
+    let margins = trimKept?.file === file ? trimKept.margins : undefined;
+    recheck = margins !== undefined;
+    if (!recheck) {
+      margins = await measureMargins(doc).catch(() => null);
+      if (serial !== loadSerial) { doc.loadingTask.destroy(); return; }
+      trimKept = { file, margins };
+    }
+    trimDocument(doc, margins);
+  }
+
   const stage = back;
   await stage.close();
   stage.doc = doc;
@@ -214,6 +227,8 @@ async function load(file, place) {
   await stage.viewer.firstPagePromise;
   if (serial !== loadSerial) return;
 
+  // Where the reader is now, not when the file was asked for.
+  const keep = place ?? (again ? front.place : null);
   stage.viewer.currentScaleValue = String(keep?.scale ?? defaultScale);
   if (keep) stage.place = keep;
   await stage.painted();
@@ -231,6 +246,140 @@ async function load(file, place) {
   const meta = await doc.getMetadata().catch(() => null);
   post('loaded', { file, pages: doc.numPages, title: meta?.info?.Title || '', again: !!again });
   reportPlace();
+
+  if (recheck) {
+    const margins = await measureMargins(doc).catch(() => null);
+    if (serial === loadSerial && trimming && !sameMargins(margins, trimKept?.margins)) {
+      trimKept = { file, margins };
+      load(file);
+    }
+  }
+}
+
+
+// --- Trimming margins ---------------------------------------------------------
+
+// With margins trimmed, each page is shown cut to the box that holds the
+// ink of the whole document, so the text fills the window.  The cut is
+// made where pdf.js reads a page's size (its `view`), so drawing, text,
+// links and destinations all follow it; SyncTeX keeps the whole page.
+
+let trimming = false;
+let trimKept = null;       // {file, margins}: the cut, kept across rebuilds
+
+function fullBox(pdfPage) {
+  return pdfPage ? (pdfPage.vellumFull ?? pdfPage.view) : null;
+}
+
+// Cut every page DOC gives out by MARGINS ({odd, even}, each {left, right,
+// top, bottom} in PDF units), or not at all if null.
+function trimDocument(doc, cuts) {
+  const getPage = doc.getPage.bind(doc);
+  doc.getPage = async (n) => {
+    const page = await getPage(n);
+    const margins = cuts && (n % 2 ? cuts.odd : cuts.even);
+    if (!page.vellumFull) {
+      const full = page.view;
+      page.vellumFull = full;
+      Object.defineProperty(page, 'view', {
+        configurable: true,
+        get() {
+          const m = page.vellumMargins;
+          if (!m || page.vellumWhole) return full;
+          return [full[0] + m.left, full[1] + m.bottom, full[2] - m.right, full[3] - m.top];
+        },
+      });
+    }
+    const [x0, y0, x1, y1] = page.vellumFull;
+    const fits = margins && x1 - x0 - margins.left - margins.right > (x1 - x0) * 0.3
+      && y1 - y0 - margins.top - margins.bottom > (y1 - y0) * 0.3;
+    page.vellumMargins = fits ? margins : null;
+    return page;
+  };
+}
+
+// The margins no page of DOC puts ink in, found by drawing a sample of its
+// pages small (without the boxes around links) and looking.  Odd and even
+// pages are measured apart, since a two-sided document sets their text
+// differently.
+async function measureMargins(doc) {
+  let odd = await measureSome(doc, 1);
+  let even = await measureSome(doc, 0);
+  if (!odd || !even) return odd || even ? { odd: odd ?? even, even: even ?? odd } : null;
+  // Both are cut to the same size, the smaller widened evenly about its
+  // text, so pages keep one width as they go by.
+  const widen = (m, by, a, b) => {
+    const half = by / 2;
+    const first = Math.min(m[a], half);
+    return { ...m, [a]: m[a] - first, [b]: Math.max(0, m[b] - (by - first)) };
+  };
+  const across = (m) => m.left + m.right, down = (m) => m.top + m.bottom;
+  if (across(odd) > across(even)) odd = widen(odd, across(odd) - across(even), 'left', 'right');
+  else even = widen(even, across(even) - across(odd), 'left', 'right');
+  if (down(odd) > down(even)) odd = widen(odd, down(odd) - down(even), 'top', 'bottom');
+  else even = widen(even, down(even) - down(odd), 'top', 'bottom');
+  return { odd, even };
+}
+
+async function measureSome(doc, parity) {
+  const all = Array.from({ length: doc.numPages }, (_, i) => i + 1).filter((k) => k % 2 === parity);
+  const sample = 12;
+  const numbers = all.length <= sample ? all
+    : Array.from({ length: sample }, (_, i) => all[Math.round((i * (all.length - 1)) / (sample - 1))]);
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const scale = 0.5;
+  let m = null;
+  for (const number of numbers) {
+    const page = await doc.getPage(number);
+    if (page.rotate % 360) continue;
+    page.vellumWhole = true;
+    let viewport;
+    try { viewport = page.getViewport({ scale }); } finally { page.vellumWhole = false; }
+    const width = canvas.width = Math.ceil(viewport.width);
+    const height = canvas.height = Math.ceil(viewport.height);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+    try {
+      await page.render({ canvasContext: ctx, viewport,
+                          annotationMode: pdfjsLib.AnnotationMode.DISABLE }).promise;
+    } catch { continue; }
+    const data = ctx.getImageData(0, 0, width, height).data;
+    let minX = width, maxX = -1, minY = height, maxY = -1;
+    for (let y = 0; y < height; y++) {
+      let row = y * width * 4;
+      for (let x = 0; x < width; x++, row += 4) {
+        if (data[row] < 235 || data[row + 1] < 235 || data[row + 2] < 235) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX < 0) continue;   // a blank page
+    const here = { left: minX / scale, right: (width - 1 - maxX) / scale,
+                   top: minY / scale, bottom: (height - 1 - maxY) / scale };
+    m = m ? { left: Math.min(m.left, here.left), right: Math.min(m.right, here.right),
+              top: Math.min(m.top, here.top), bottom: Math.min(m.bottom, here.bottom) } : here;
+  }
+  if (!m) return null;
+  const pad = 8;
+  return { left: Math.max(0, m.left - pad), right: Math.max(0, m.right - pad),
+           top: Math.max(0, m.top - pad), bottom: Math.max(0, m.bottom - pad) };
+}
+
+function sameMargins(a, b) {
+  if (!a || !b) return a === b;
+  return ['odd', 'even'].every((side) => ['left', 'right', 'top', 'bottom'].every(
+    (k) => Math.abs(a[side][k] - b[side][k]) < 2));
+}
+
+function trim(on) {
+  if (!!on === trimming) return;
+  trimming = !!on;
+  trimKept = null;
+  if (currentFile) load(currentFile);
 }
 
 
@@ -393,8 +542,16 @@ function pagePoint(event) {
   const rect = pageDiv.getBoundingClientRect();
   const [px, py] = view.viewport.convertToPdfPoint(event.clientX - rect.left - pageDiv.clientLeft,
                                                     event.clientY - rect.top - pageDiv.clientTop);
-  const [x0, , , y1] = view.viewport.viewBox;
+  const [x0, , , y1] = fullBox(view.pdfPage) ?? view.viewport.viewBox;
   return { page: number, x: px - x0, y: y1 - py };
+}
+
+// How a page is shown, in SyncTeX's terms: where the part shown starts on
+// the whole page (it is less when margins are trimmed), and its size.
+function frameOf(view) {
+  const [x0, y0, x1, y1] = view.viewport.viewBox;
+  const [fx0, , , fy1] = fullBox(view.pdfPage) ?? view.viewport.viewBox;
+  return { dx: x0 - fx0, dy: fy1 - y1, width: x1 - x0, height: y1 - y0 };
 }
 
 function wordAt(event) {
@@ -431,14 +588,13 @@ function sync(boxes, tick = true) {
   const first = boxes[0];
   const view = v.getPageView(first.page - 1);
   if (!view) return;
-  const [x0, y0, x1, y1] = view.viewport.viewBox;
-  const width = x1 - x0, height = y1 - y0;
+  const { dx, dy, width, height } = frameOf(view);
   const div = view.div;
   const c = front.container;
 
   // Bring the line a third of the way down the view, unless it is already
   // comfortably in sight: the eye should not have to chase the page.
-  const y = div.offsetTop + div.clientTop + (first.v / height) * div.clientHeight;
+  const y = div.offsetTop + div.clientTop + ((first.v - dy) / height) * div.clientHeight;
   const margin = c.clientHeight * 0.15;
   if (y < c.scrollTop + margin || y > c.scrollTop + c.clientHeight - margin) {
     const target = y - c.clientHeight / 3;
@@ -454,8 +610,8 @@ function sync(boxes, tick = true) {
     const band = document.createElement('div');
     band.className = 'sync-band';
     const pad = 2;
-    band.style.left = `calc(${(box.h / width) * 100}% - ${pad}px)`;
-    band.style.top = `calc(${((box.v - box.H) / height) * 100}% - ${pad}px)`;
+    band.style.left = `calc(${((box.h - dx) / width) * 100}% - ${pad}px)`;
+    band.style.top = `calc(${((box.v - box.H - dy) / height) * 100}% - ${pad}px)`;
     band.style.width = `calc(${(box.W / width) * 100}% + ${2 * pad}px)`;
     band.style.height = `calc(${(Math.max(box.H, 6) / height) * 100}% + ${2 * pad}px)`;
     div.append(band);
@@ -464,8 +620,8 @@ function sync(boxes, tick = true) {
   if (!tick) return;
   const mark = document.createElement('div');
   mark.className = 'sync-tick';
-  mark.style.left = `calc(${(first.h / width) * 100}% - 12px)`;
-  mark.style.top = `${((first.v - first.H) / height) * 100}%`;
+  mark.style.left = `calc(${((first.h - dx) / width) * 100}% - 12px)`;
+  mark.style.top = `${((first.v - first.H - dy) / height) * 100}%`;
   mark.style.width = '2px';
   mark.style.height = `${(Math.max(first.H, 6) / height) * 100}%`;
   div.append(mark);
@@ -566,7 +722,7 @@ async function mark(page, start, end) {
   const view = front.viewer.getPageView(page - 1);
   if (!entry || !view) return;
   const from = unitIndex(entry.text, start), to = unitIndex(entry.text, end);
-  const [x0, , , y1] = view.viewport.viewBox;
+  const [x0, , , y1] = fullBox(view.pdfPage) ?? view.viewport.viewBox;
   const boxes = [];
   for (const { start: s, item } of entry.items) {
     const e = s + item.str.length;
@@ -810,7 +966,7 @@ function theme(colours) {
 
 window.vellum = {
   load, scroll, page, edge, history, zoom, goto, sync, find, findClose, outline, selection, theme,
-  hints, hintsFilter, hintsClear, hintFollow, pageTexts, mark,
+  hints, hintsFilter, hintsClear, hintFollow, pageTexts, mark, trim,
   place: (p) => { front.place = p; reportPlace(); },
   // A place kept in a bookmark or a register: a jump, at the zoom of now.
   jump: (p) => { remember(); front.place = { ...p, scale: null }; reportPlace(); },

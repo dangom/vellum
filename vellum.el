@@ -67,6 +67,11 @@
   "Function returning the PDF built from the current source buffer."
   :type 'function)
 
+(defcustom vellum-trim-margins nil
+  "Whether a PDF opens with its margins trimmed away.
+\\<vellum-mode-map>\\[vellum-trim-margins] turns trimming on and off in a buffer."
+  :type 'boolean)
+
 (defcustom vellum-hint-characters "asdfghjkl"
   "The characters labels are made of, for following a link by keyboard."
   :type 'string)
@@ -106,6 +111,8 @@
   "A place to go to once the buffer's view is in its window.")
 (defvar-local vellum--text nil
   "The text of each page, a vector, as the viewer last gave it.")
+(defvar-local vellum--trim nil
+  "Whether this buffer's PDF is shown with its margins trimmed.")
 (defvar-local vellum--hints nil
   "The links labelled in view, as the viewer last listed them.")
 
@@ -239,6 +246,7 @@ recently, else the hidden one."
                           "vellum://app/index.html"
                           (vellum--channel))
     (vellum--send view "theme" (vellum--colours))
+    (when vellum--trim (vellum--send view "trim" t))
     (vellum--load view place)
     view))
 
@@ -568,6 +576,7 @@ The view may read that file and no other."
   "w" #'vellum-fit-width
   "f" #'vellum-fit-page
   "1" #'vellum-actual-size
+  "c" #'vellum-trim-margins
   "s" #'vellum-search
   "r" #'vellum-search-backward
   "o" #'imenu
@@ -609,6 +618,7 @@ key held, goes to the TeX source of that spot.
               imenu-default-goto-function #'vellum--imenu-goto
               imenu-auto-rescan t
               bookmark-make-record-function #'vellum-bookmark-make-record)
+  (setq vellum--trim vellum-trim-margins)
   (add-hook 'kill-buffer-hook #'vellum--stop nil t)
   (add-hook 'change-major-mode-hook #'vellum--stop nil t)
   (add-hook 'write-contents-functions #'always nil t)
@@ -748,6 +758,15 @@ key held, goes to the TeX source of that spot.
        (vellum--js "zoom" "page-fit"))
 (defun vellum-actual-size () "Show the PDF at its printed size." (interactive)
        (vellum--js "zoom" "1"))
+
+(defun vellum-trim-margins (&optional arg)
+  "Trim the margins away, so the text fills the window; or show them again.
+With ARG, trim if it is positive, else show them."
+  (interactive (list (or current-prefix-arg 'toggle)))
+  (setq vellum--trim (if (eq arg 'toggle) (not vellum--trim)
+                       (> (prefix-numeric-value arg) 0)))
+  (vellum--js-all "trim" vellum--trim)
+  (message (if vellum--trim "Margins trimmed" "Margins shown")))
 
 (defun vellum-copy ()
   "Copy the text selected in the PDF."

@@ -20,6 +20,8 @@ Emacs keys and `C-M-v` scrolls it from the source window.
 - **Search, outline, copy.** `C-s`, `imenu` (the PDF's table of contents), and
   `M-w` on a mouse selection.  `M-s o` lists the lines matching a regexp, as
   `occur` does; `M-g n` and `M-g p` go through them in the PDF.
+- **Trimmed margins.** `c` cuts the margins away so the text fills the
+  window; odd and even pages are each cut to their own text block.
 - **Splits like any buffer.** Each window showing a PDF has its own view,
   with its own place and zoom; keys go to the selected window's.
 - **Places to come back to.** `C-x r m` bookmarks the place, `m` keeps it in
@@ -60,6 +62,7 @@ forward search.
 | `M-<` `M->` | start, end |
 | `M-g g` | go to a page |
 | `+` `-` `w` `f` `1` | zoom in, out; fit width; fit page; actual size |
+| `c` | trim the margins, or show them again |
 | `C-s` `C-r` | search, and again; `C-g` clears the marks |
 | `M-s o` | list the lines matching a regexp |
 | `o` | outline |
