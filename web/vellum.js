@@ -9,7 +9,7 @@ import * as pdfjsLib from './pdfjs/build/pdf.min.mjs';
 globalThis.pdfjsLib = pdfjsLib;
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('pdfjs/build/pdf.worker.min.mjs', location.href).href;
 
-const { EventBus, PDFViewer, PDFLinkService, PDFFindController, LinkTarget, FindState } =
+const { EventBus, PDFViewer, PDFLinkService, PDFFindController, LinkTarget, FindState, SpreadMode } =
   await import('./pdfjs/web/pdf_viewer.mjs');
 
 const ASSET = (path) => new URL(`pdfjs/${path}/`, location.href).href;
@@ -227,6 +227,7 @@ async function load(file, place) {
   await stage.viewer.firstPagePromise;
   if (serial !== loadSerial) return;
 
+  stage.viewer.spreadMode = spread;
   // Where the reader is now, not when the file was asked for.
   const keep = place ?? (again ? front.place : null);
   stage.viewer.currentScaleValue = String(keep?.scale ?? defaultScale);
@@ -383,6 +384,24 @@ function trim(on) {
 }
 
 
+// --- Two pages side by side ----------------------------------------------------
+
+// 'none', one page to a row; 'odd', pages side by side from the first;
+// 'even', the first page alone and then pairs, as a book opens.
+let spread = SpreadMode.NONE;
+
+function spreads(mode) {
+  spread = { odd: SpreadMode.ODD, even: SpreadMode.EVEN }[mode] ?? SpreadMode.NONE;
+  for (const stage of [front, back]) {
+    if (!stage.doc) continue;
+    const place = stage.place;
+    stage.viewer.spreadMode = spread;
+    if (place) stage.place = { ...place, scale: null };
+  }
+  reportPlace();
+}
+
+
 // --- Moving about ------------------------------------------------------------
 
 function scroll(unit, amount, smooth = true) {
@@ -405,7 +424,24 @@ function page(n, relative = false) {
   const v = front.viewer;
   if (!v.pagesCount) return;
   if (!relative) remember();
-  const target = Math.min(Math.max(1, relative ? v.currentPageNumber + n : n), v.pagesCount);
+  let target = Math.min(Math.max(1, relative ? v.currentPageNumber + n : n), v.pagesCount);
+  if (relative && v.spreadMode !== SpreadMode.NONE) {
+    // Side by side, a page further is a row further: the next page that
+    // starts lower (or higher) than the last.
+    const step = Math.sign(n);
+    target = front.place?.page ?? v.currentPageNumber;
+    for (let rows = Math.abs(n); rows > 0; rows--) {
+      const top = v.getPageView(target - 1).div.offsetTop;
+      let next = target;
+      while (next + step >= 1 && next + step <= v.pagesCount
+             && v.getPageView(next - 1).div.offsetTop === top) next += step;
+      if (v.getPageView(next - 1).div.offsetTop === top) break;
+      // Going back, land on the first page of that row.
+      const rowTop = v.getPageView(next - 1).div.offsetTop;
+      while (step < 0 && next > 1 && v.getPageView(next - 2).div.offsetTop === rowTop) next--;
+      target = next;
+    }
+  }
   const div = v.getPageView(target - 1).div;
   front.container.scrollTo({ top: div.offsetTop, behavior: 'instant' });
 }
@@ -469,7 +505,8 @@ function fitScale(stage) {
   const view = v.pagesCount && v.getPageView(v.currentPageNumber - 1);
   if (!view || !v.currentScale) return 0;
   const c = stage.container;
-  const width = view.viewport.width / v.currentScale;
+  const across = v.spreadMode === SpreadMode.NONE ? 1 : 2;
+  const width = (across * view.viewport.width) / v.currentScale;
   const height = view.viewport.height / v.currentScale;
   return Math.min(c.clientWidth / width, c.clientHeight / height);
 }
@@ -966,7 +1003,7 @@ function theme(colours) {
 
 window.vellum = {
   load, scroll, page, edge, history, zoom, goto, sync, find, findClose, outline, selection, theme,
-  hints, hintsFilter, hintsClear, hintFollow, pageTexts, mark, trim,
+  hints, hintsFilter, hintsClear, hintFollow, pageTexts, mark, trim, spreads,
   place: (p) => { front.place = p; reportPlace(); },
   // A place kept in a bookmark or a register: a jump, at the zoom of now.
   jump: (p) => { remember(); front.place = { ...p, scale: null }; reportPlace(); },

@@ -72,6 +72,14 @@
 \\<vellum-mode-map>\\[vellum-trim-margins] turns trimming on and off in a buffer."
   :type 'boolean)
 
+(defcustom vellum-spread 'none
+  "How pages are laid out: one to a row, or two side by side.
+`odd' sets them in pairs from the first page; `even' puts the first
+page alone and pairs the rest, as a book opens."
+  :type '(choice (const :tag "One page to a row" none)
+                 (const :tag "Pairs from the first page" odd)
+                 (const :tag "First page alone, then pairs" even)))
+
 (defcustom vellum-hint-characters "asdfghjkl"
   "The characters labels are made of, for following a link by keyboard."
   :type 'string)
@@ -113,6 +121,8 @@
   "The text of each page, a vector, as the viewer last gave it.")
 (defvar-local vellum--trim nil
   "Whether this buffer's PDF is shown with its margins trimmed.")
+(defvar-local vellum--spread 'none
+  "How this buffer's PDF lays out its pages: none, odd or even.")
 (defvar-local vellum--hints nil
   "The links labelled in view, as the viewer last listed them.")
 
@@ -247,6 +257,7 @@ recently, else the hidden one."
                           (vellum--channel))
     (vellum--send view "theme" (vellum--colours))
     (when vellum--trim (vellum--send view "trim" t))
+    (unless (eq vellum--spread 'none) (vellum--send view "spreads" vellum--spread))
     (vellum--load view place)
     view))
 
@@ -577,6 +588,7 @@ The view may read that file and no other."
   "f" #'vellum-fit-page
   "1" #'vellum-actual-size
   "c" #'vellum-trim-margins
+  "2" #'vellum-two-pages
   "s" #'vellum-search
   "r" #'vellum-search-backward
   "o" #'imenu
@@ -618,7 +630,8 @@ key held, goes to the TeX source of that spot.
               imenu-default-goto-function #'vellum--imenu-goto
               imenu-auto-rescan t
               bookmark-make-record-function #'vellum-bookmark-make-record)
-  (setq vellum--trim vellum-trim-margins)
+  (setq vellum--trim vellum-trim-margins
+        vellum--spread vellum-spread)
   (add-hook 'kill-buffer-hook #'vellum--stop nil t)
   (add-hook 'change-major-mode-hook #'vellum--stop nil t)
   (add-hook 'write-contents-functions #'always nil t)
@@ -767,6 +780,20 @@ With ARG, trim if it is positive, else show them."
                        (> (prefix-numeric-value arg) 0)))
   (vellum--js-all "trim" vellum--trim)
   (message (if vellum--trim "Margins trimmed" "Margins shown")))
+
+(defun vellum-two-pages (&optional book)
+  "Show pages two side by side, or one to a row again.
+With a prefix argument BOOK, the first page stands alone and the rest
+are paired as a book opens."
+  (interactive "P")
+  (setq vellum--spread (cond (book 'even)
+                             ((eq vellum--spread 'none) 'odd)
+                             (t 'none)))
+  (vellum--js-all "spreads" vellum--spread)
+  (message (pcase vellum--spread
+             ('none "One page to a row")
+             ('odd "Two pages side by side")
+             ('even "Two pages side by side, as a book"))))
 
 (defun vellum-copy ()
   "Copy the text selected in the PDF."
