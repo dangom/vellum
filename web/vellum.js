@@ -737,6 +737,8 @@ window.vellum = {
   load, scroll, page, edge, history, zoom, goto, sync, find, findClose, outline, selection, theme,
   hints, hintsFilter, hintsClear, hintFollow,
   place: (p) => { front.place = p; reportPlace(); },
+  // A place kept in a bookmark or a register: a jump, at the zoom of now.
+  jump: (p) => { remember(); front.place = { ...p, scale: null }; reportPlace(); },
 };
 
 post('ready');

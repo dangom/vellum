@@ -100,6 +100,10 @@
 (defvar-local vellum--retries 0)
 (defvar-local vellum--outline nil)
 (defvar-local vellum--query nil)
+(defvar-local vellum--title nil
+  "The PDF's title, from its metadata, once loaded.")
+(defvar-local vellum--pending-place nil
+  "A place to go to once the buffer's view is in its window.")
 (defvar-local vellum--hints nil
   "The links labelled in view, as the viewer last listed them.")
 
@@ -380,7 +384,8 @@ The view may read that file and no other."
            (vellum-module-eval (vellum--view-id view) script))))
       ('loaded
        (setf (vellum--view-loaded view) t)
-       (setq vellum--retries 0)
+       (setq vellum--retries 0
+             vellum--title (and .title (not (string-empty-p .title)) .title))
        (let ((pending (vellum--view-after-load view)))
          (setf (vellum--view-after-load view) nil)
          (mapc #'funcall pending))
@@ -531,6 +536,9 @@ The view may read that file and no other."
   "<remap> <isearch-backward>" #'vellum-search-backward
   "<remap> <keyboard-quit>" #'vellum-quit
   "<remap> <revert-buffer>" #'vellum-revert
+  "<remap> <point-to-register>" #'vellum-place-to-register
+  "m" #'vellum-place-to-register
+  "'" #'jump-to-register
   "SPC" #'vellum-scroll-down
   "S-SPC" #'vellum-scroll-up
   "DEL" #'vellum-scroll-up
@@ -588,7 +596,8 @@ key held, goes to the TeX source of that spot.
               right-margin-width 0
               imenu-create-index-function #'vellum--imenu-index
               imenu-default-goto-function #'vellum--imenu-goto
-              imenu-auto-rescan t)
+              imenu-auto-rescan t
+              bookmark-make-record-function #'vellum-bookmark-make-record)
   (add-hook 'kill-buffer-hook #'vellum--stop nil t)
   (add-hook 'change-major-mode-hook #'vellum--stop nil t)
   (add-hook 'write-contents-functions #'always nil t)
@@ -772,6 +781,111 @@ An empty answer searches again for the previous query."
 
 (defun vellum--imenu-goto (_name page &rest _)
   (vellum--js "page" page))
+
+
+;;; Places to come back to: bookmarks, registers, Org links
+
+(defun vellum--name-place (place)
+  "A name for PLACE in the current buffer's PDF: its title and page."
+  (format "%s, p. %d" (or vellum--title (file-name-nondirectory buffer-file-name))
+          (alist-get 'page place 1)))
+
+(defun vellum-goto-place (place)
+  "Go to PLACE (an alist as `vellum--place' gives) in the current buffer.
+The view that moves is the one in the selected window, once the buffer
+has been put in a window; the place left can be gone back to."
+  (setq vellum--pending-place place)
+  (run-at-time 0 nil
+               (lambda (buffer)
+                 (when (buffer-live-p buffer)
+                   (with-current-buffer buffer
+                     (vellum--sync-views)
+                     (when-let* ((place vellum--pending-place)
+                                 (view (vellum--view)))
+                       (setq vellum--pending-place nil)
+                       (if (vellum--view-loaded view)
+                           (vellum--send view "jump" place)
+                         (push (lambda () (vellum--send view "jump" place))
+                               (vellum--view-after-load view)))))))
+               (current-buffer)))
+
+(defun vellum--visit (file place)
+  "Make the current buffer FILE's, in Vellum mode, on its way to PLACE."
+  (unless (file-exists-p file) (user-error "No such PDF: %s" file))
+  (set-buffer (find-file-noselect file))
+  (unless (derived-mode-p 'vellum-mode) (vellum-mode))
+  (when place (vellum-goto-place place)))
+
+;; Bookmarks
+
+(defun vellum-bookmark-make-record ()
+  "A bookmark of the place in this PDF."
+  (let ((place (vellum--place)))
+    `(,(vellum--name-place place)
+      (filename . ,buffer-file-name)
+      (vellum-place . ,place)
+      (handler . vellum-bookmark-jump))))
+
+(declare-function bookmark-get-filename "bookmark")
+(declare-function bookmark-prop-get "bookmark")
+
+;;;###autoload
+(defun vellum-bookmark-jump (bookmark)
+  "Go to the place in a PDF that BOOKMARK keeps."
+  (vellum--visit (bookmark-get-filename bookmark)
+                 (bookmark-prop-get bookmark 'vellum-place)))
+
+;; Registers
+
+(cl-defstruct (vellum--register (:constructor vellum--register-make) (:copier nil))
+  file place name)
+
+(defun vellum-place-to-register (register)
+  "Keep the place in this PDF in REGISTER; `jump-to-register' comes back."
+  (interactive (list (register-read-with-preview "Place to register: ")))
+  (let ((place (vellum--place)))
+    (unless place (user-error "The PDF is not shown yet"))
+    (set-register register (vellum--register-make :file buffer-file-name :place place
+                                                  :name (vellum--name-place place)))
+    (message "%s in register %s" (vellum--name-place place)
+             (single-key-description register))))
+
+(cl-defmethod register-val-jump-to ((value vellum--register) _arg)
+  (vellum--visit (vellum--register-file value) (vellum--register-place value))
+  (switch-to-buffer (current-buffer)))
+
+(cl-defmethod register-val-describe ((value vellum--register) _verbose)
+  (princ (format "PDF: %s" (vellum--register-name value))))
+
+;; Org links: vellum:FILE::PAGE++TOP, TOP being how far down the page.
+
+(declare-function org-link-set-parameters "ol")
+(declare-function org-link-store-props "ol")
+
+(defun vellum-org-store-link (&optional _interactive)
+  "Store a link to the place in this PDF, for `org-store-link'."
+  (when (derived-mode-p 'vellum-mode)
+    (let ((place (vellum--place)))
+      (org-link-store-props
+       :type "vellum"
+       :link (format "vellum:%s::%d++%.3f" (abbreviate-file-name buffer-file-name)
+                     (alist-get 'page place 1) (alist-get 'top place 0))
+       :description (vellum--name-place place)))))
+
+(defun vellum-org-follow (path &optional _arg)
+  "Open the PDF place PATH, of the form FILE::PAGE++TOP."
+  (let* ((parts (split-string path "::"))
+         (spot (and (cdr parts) (split-string (cadr parts) "++")))
+         (page (and spot (string-to-number (car spot))))
+         (top (if (cdr spot) (string-to-number (cadr spot)) 0)))
+    (vellum--visit (expand-file-name (car parts))
+                   (and page (> page 0) `((page . ,page) (top . ,top) (left . 0))))
+    (pop-to-buffer (current-buffer))))
+
+(with-eval-after-load 'ol
+  (org-link-set-parameters "vellum"
+                           :follow #'vellum-org-follow
+                           :store #'vellum-org-store-link))
 
 
 ;;; SyncTeX

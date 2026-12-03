@@ -21,6 +21,9 @@ Emacs keys and `C-M-v` scrolls it from the source window.
   `M-w` on a mouse selection.
 - **Splits like any buffer.** Each window showing a PDF has its own view,
   with its own place and zoom; keys go to the selected window's.
+- **Places to come back to.** `C-x r m` bookmarks the place, `m` keeps it in
+  a register for `'` (or `C-x r j`) to go back to, and `org-store-link` makes
+  a `vellum:` link to the page.
 - It remembers where you were in each file.
 
 ## Requirements
@@ -60,6 +63,7 @@ forward search.
 | `o` | outline |
 | `F` | follow a link by its label |
 | `l` `B` `N` | back after a link or a jump; back; forward again |
+| `m` `'` | keep the place in a register; go to a register |
 | `M-w` | copy the selection |
 | `g` | reload |
 
