@@ -104,6 +104,8 @@
   "The PDF's title, from its metadata, once loaded.")
 (defvar-local vellum--pending-place nil
   "A place to go to once the buffer's view is in its window.")
+(defvar-local vellum--text nil
+  "The text of each page, a vector, as the viewer last gave it.")
 (defvar-local vellum--hints nil
   "The links labelled in view, as the viewer last listed them.")
 
@@ -144,24 +146,30 @@
                              :coding 'utf-8
                              :filter #'vellum--filter))))
 
-(defvar vellum--partial "")
+(defvar vellum--chunks nil
+  "The start of a message still being received, as chunks, the last first.")
 
 (defun vellum--filter (_process output)
-  (let* ((lines (split-string (concat vellum--partial output) "\n"))
-         (complete (butlast lines)))
-    (setq vellum--partial (car (last lines)))
-    (dolist (line complete)
-      (unless (string-empty-p line)
-        (condition-case err
-            (let* ((message (json-parse-string line :object-type 'alist
-                                               :array-type 'list
-                                               :null-object nil
-                                               :false-object nil))
-                   (view (gethash (alist-get 'id message) vellum--views)))
-              (when (and view (buffer-live-p (vellum--view-buffer view)))
-                (with-current-buffer (vellum--view-buffer view)
-                  (vellum--receive view (intern (alist-get 'type message)) message))))
-          (error (message "Vellum: %s" (error-message-string err))))))))
+  ;; A message may come in many pieces (a document's text does): they wait
+  ;; in a list until the line is whole, not copied into a growing string.
+  (if (not (string-search "\n" output))
+      (push output vellum--chunks)
+    (let* ((lines (split-string (apply #'concat (nreverse (cons output vellum--chunks))) "\n"))
+           (complete (butlast lines))
+           (rest (car (last lines))))
+      (setq vellum--chunks (and (not (string-empty-p rest)) (list rest)))
+      (dolist (line complete)
+        (unless (string-empty-p line)
+          (condition-case err
+              (let* ((message (json-parse-string line :object-type 'alist
+                                                 :array-type 'list
+                                                 :null-object nil
+                                                 :false-object nil))
+                     (view (gethash (alist-get 'id message) vellum--views)))
+                (when (and view (buffer-live-p (vellum--view-buffer view)))
+                  (with-current-buffer (vellum--view-buffer view)
+                    (vellum--receive view (intern (alist-get 'type message)) message))))
+            (error (message "Vellum: %s" (error-message-string err)))))))))
 
 
 ;;; Views
@@ -385,6 +393,7 @@ The view may read that file and no other."
       ('loaded
        (setf (vellum--view-loaded view) t)
        (setq vellum--retries 0
+             vellum--text nil
              vellum--title (and .title (not (string-empty-p .title)) .title))
        (let ((pending (vellum--view-after-load view)))
          (setf (vellum--view-after-load view) nil)
@@ -411,6 +420,7 @@ The view may read that file and no other."
        ;; The module passes on only web and mail addresses; be sure of it.
        (when (stringp .url) (vellum--open-url .url)))
       ('hints (setq vellum--hints (or .links 'none)))
+      ('text (setq vellum--text (vconcat .pages)))
       ('history
        (message (if (equal .empty "back") "No earlier place" "No later place")))
       ('outline
@@ -537,6 +547,7 @@ The view may read that file and no other."
   "<remap> <keyboard-quit>" #'vellum-quit
   "<remap> <revert-buffer>" #'vellum-revert
   "<remap> <point-to-register>" #'vellum-place-to-register
+  "<remap> <occur>" #'vellum-occur
   "m" #'vellum-place-to-register
   "'" #'jump-to-register
   "SPC" #'vellum-scroll-down
@@ -781,6 +792,175 @@ An empty answer searches again for the previous query."
 
 (defun vellum--imenu-goto (_name page &rest _)
   (vellum--js "page" page))
+
+
+;;; Occur
+
+(defun vellum--wait-for (variable what &optional seconds)
+  "Wait for the viewer to set the buffer-local VARIABLE; WHAT names it."
+  (with-timeout ((or seconds 2) (user-error "The viewer did not send %s" what))
+    (while (not (symbol-value variable))
+      (accept-process-output (vellum--channel) 0.05))))
+
+(defun vellum--page-texts ()
+  "The text of each page of the current buffer's PDF, as a vector."
+  (unless vellum--text
+    (let ((view (vellum--view)))
+      (unless (and view (vellum--view-loaded view)) (user-error "The PDF is not shown yet"))
+      (vellum--send view "pageTexts")
+      (vellum--wait-for 'vellum--text "the text" 60)))
+  vellum--text)
+
+(defvar-local vellum--occur-source nil
+  "The PDF buffer an occur buffer lists matches in.")
+(defvar-local vellum--occur-regexp nil)
+
+(defun vellum--occur-lines (pages regexp fold)
+  "The lines of PAGES (a vector of strings) with matches for REGEXP.
+Each is (PAGE LINE MATCHES), MATCHES being (FROM TO START END): where
+the match is in LINE, and in its page's text.  FOLD folds case."
+  (let (lines)
+    (with-temp-buffer
+      (dotimes (i (length pages))
+        (erase-buffer)
+        (insert (aref pages i))
+        (goto-char (point-min))
+        (let ((case-fold-search fold)
+              (line nil))                 ; (BOL PAGE TEXT MATCHES) being gathered
+          (while (and (not (eobp)) (re-search-forward regexp nil t))
+            (let* ((start (match-beginning 0))
+                   (end (match-end 0))
+                   (bol (save-excursion (goto-char start) (line-beginning-position)))
+                   (eol (save-excursion (goto-char start) (line-end-position))))
+              (if (= start end)
+                  (forward-char 1)        ; an empty match lists nothing
+                (unless (eql (car line) bol)
+                  (when line (push line lines))
+                  (setq line (list bol (1+ i) (buffer-substring-no-properties bol eol) nil)))
+                (push (list (- start bol) (- (min end eol) bol) (1- start) (1- end))
+                      (nth 3 line)))))
+          (when line (push line lines)))))
+    (mapcar (lambda (line) (list (nth 1 line) (nth 2 line) (reverse (nth 3 line))))
+            (nreverse lines))))
+
+(defun vellum-occur (regexp)
+  "List the lines of the PDF that match REGEXP.
+As in isearch, an upper-case letter makes the search case-sensitive."
+  (interactive (list (read-regexp "List lines matching" 'regexp-history-last)))
+  (let* ((source (current-buffer))
+         (lines (vellum--occur-lines (vellum--page-texts) regexp
+                                     (isearch-no-upper-case-p regexp t)))
+         (count (apply #'+ (mapcar (lambda (line) (length (nth 2 line))) lines))))
+    (if (null lines)
+        (message "No match for \"%s\"" regexp)
+      (with-current-buffer (get-buffer-create (format "*Vellum occur: %s*" (buffer-name)))
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (vellum-occur-mode)
+          (setq vellum--occur-source source
+                vellum--occur-regexp regexp
+                next-error-last-buffer (current-buffer))
+          (insert (format "%d match%s for \"%s\" in %s\n" count (if (= count 1) "" "es")
+                          regexp (buffer-name source)))
+          (pcase-dolist (`(,page ,text ,matches) lines)
+            (let ((prefix (format "%5d: " page))
+                  (first (cl-destructuring-bind (_ _ start end) (car matches)
+                           (list page start end))))
+              (setq text (copy-sequence text))
+              (pcase-dolist (`(,from ,to ,start ,end) matches)
+                (add-text-properties from to `(face match vellum-occur ,(list page start end))
+                                     text))
+              (insert (propertize (concat (propertize prefix 'face 'shadow) text)
+                                  'vellum-line first 'vellum-indent (length prefix)
+                                  'mouse-face 'highlight 'follow-link t)
+                      "\n")))
+          (goto-char (point-min))
+          (forward-line 1)
+          (forward-char (get-text-property (point) 'vellum-indent)))
+        (display-buffer (current-buffer) '(nil (inhibit-same-window . t)))))))
+
+(defun vellum--occur-at (&optional pos)
+  "The (PAGE START END) of the match at POS, or of its line's first."
+  (let ((pos (or pos (point))))
+    (or (get-text-property pos 'vellum-occur)
+        (get-text-property pos 'vellum-line))))
+
+(defun vellum-occur-show (&optional pos)
+  "Show in the PDF the match at POS, without leaving this buffer."
+  (interactive)
+  (pcase (vellum--occur-at pos)
+    (`(,page ,start ,end)
+     (let ((source vellum--occur-source))
+       (unless (buffer-live-p source) (user-error "The PDF's buffer is gone"))
+       (unless (get-buffer-window source 'visible)
+         (display-buffer source '(nil (inhibit-same-window . t))))
+       (with-current-buffer source
+         (vellum--sync-views)
+         (with-selected-window (get-buffer-window source 'visible)
+           (vellum--js "mark" page start end)))))
+    (_ (user-error "No match here"))))
+
+(defun vellum-occur-goto (&optional event)
+  "Go to the match at point (or clicked) in the PDF."
+  (interactive (list last-nonmenu-event))
+  (let ((pos (if (mouse-event-p event) (posn-point (event-start event)) (point))))
+    (vellum-occur-show pos)
+    (pop-to-buffer vellum--occur-source)))
+
+(defun vellum-occur-next (&optional n)
+  "Move to the Nth next line of matches and show it."
+  (interactive "p")
+  (vellum--occur-move (or n 1))
+  (vellum-occur-show))
+
+(defun vellum-occur-previous (&optional n)
+  "Move to the Nth previous line of matches and show it."
+  (interactive "p")
+  (vellum--occur-move (- (or n 1)))
+  (vellum-occur-show))
+
+(defun vellum--occur-move (n)
+  (let ((step (if (< n 0) -1 1)))
+    (dotimes (_ (abs n))
+      (let ((start (point)))
+        (forward-line step)
+        (while (and (not (get-text-property (point) 'vellum-line))
+                    (zerop (forward-line step))))
+        (unless (get-text-property (point) 'vellum-line)
+          (goto-char start)
+          (user-error "No more matches"))))
+    (goto-char (+ (line-beginning-position)
+                  (get-text-property (point) 'vellum-indent)))))
+
+(defun vellum--occur-next-error (n &optional reset)
+  (when reset (goto-char (point-min)))
+  (vellum--occur-move n)
+  (when-let* ((window (get-buffer-window (current-buffer))))
+    (set-window-point window (point)))
+  (vellum-occur-show))
+
+(defun vellum-occur-rerun ()
+  "Search the PDF again, as it now is."
+  (interactive)
+  (let ((regexp vellum--occur-regexp))
+    (with-current-buffer vellum--occur-source
+      (vellum-occur regexp))))
+
+(defvar-keymap vellum-occur-mode-map
+  :doc "Keys for the list of matches in a PDF."
+  "RET" #'vellum-occur-goto
+  "<mouse-2>" #'vellum-occur-goto
+  "C-o" #'vellum-occur-show
+  "n" #'vellum-occur-next
+  "p" #'vellum-occur-previous
+  "g" #'vellum-occur-rerun)
+
+(define-derived-mode vellum-occur-mode special-mode "Vellum-Occur"
+  "The lines of a PDF that match a regexp.
+\\{vellum-occur-mode-map}"
+  :interactive nil
+  (setq-local next-error-function #'vellum--occur-next-error)
+  (setq truncate-lines t))
 
 
 ;;; Places to come back to: bookmarks, registers, Org links

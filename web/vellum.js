@@ -425,7 +425,7 @@ document.addEventListener('contextmenu', (e) => e.preventDefault());
 
 // Show where a source line landed.  BOXES are {page, h, v, W, H}: the left
 // end of the baseline, and the width and height of the line above it.
-function sync(boxes) {
+function sync(boxes, tick = true) {
   const v = front.viewer;
   if (!boxes?.length || !v.pagesCount) return;
   const first = boxes[0];
@@ -461,14 +461,15 @@ function sync(boxes) {
     div.append(band);
     band.addEventListener('animationend', () => band.remove());
   }
-  const tick = document.createElement('div');
-  tick.className = 'sync-tick';
-  tick.style.left = `calc(${(first.h / width) * 100}% - 12px)`;
-  tick.style.top = `${((first.v - first.H) / height) * 100}%`;
-  tick.style.width = '2px';
-  tick.style.height = `${(Math.max(first.H, 6) / height) * 100}%`;
-  div.append(tick);
-  tick.addEventListener('animationend', () => tick.remove());
+  if (!tick) return;
+  const mark = document.createElement('div');
+  mark.className = 'sync-tick';
+  mark.style.left = `calc(${(first.h / width) * 100}% - 12px)`;
+  mark.style.top = `${((first.v - first.H) / height) * 100}%`;
+  mark.style.width = '2px';
+  mark.style.height = `${(Math.max(first.H, 6) / height) * 100}%`;
+  div.append(mark);
+  mark.addEventListener('animationend', () => mark.remove());
 }
 
 
@@ -507,6 +508,80 @@ async function outline() {
   };
   await walk(await doc.getOutline(), 0);
   post('outline', { items });
+}
+
+// The text of every page, for Emacs to search with its own regexps.  A
+// page's text is its items run together, a line ending where pdf.js saw
+// one; each item remembers where in it it starts.
+const pageTextCache = new WeakMap();
+function pageTextsOf(stage) {
+  const doc = stage.doc;
+  let found = pageTextCache.get(doc);
+  if (!found) {
+    found = (async () => {
+      const pages = [];
+      for (let n = 1; n <= doc.numPages; n++) {
+        const content = await (await doc.getPage(n)).getTextContent().catch(() => ({ items: [] }));
+        let text = '';
+        const items = [];
+        for (const item of content.items) {
+          if (typeof item.str !== 'string') continue;
+          items.push({ start: text.length, item });
+          text += item.str;
+          if (item.hasEOL) text += '\n';
+        }
+        pages.push({ text, items });
+      }
+      return pages;
+    })();
+    pageTextCache.set(doc, found);
+  }
+  return found;
+}
+
+async function pageTexts() {
+  if (!front.doc) return;
+  const pages = await pageTextsOf(front);
+  post('text', { pages: pages.map((p) => p.text) });
+}
+
+// Emacs counts characters, JavaScript UTF-16 units: the index of the
+// COUNT-th character of TEXT.
+function unitIndex(text, count) {
+  let i = 0;
+  for (let n = 0; n < count && i < text.length; n++) {
+    const code = text.charCodeAt(i);
+    i += code >= 0xd800 && code < 0xdc00 ? 2 : 1;
+  }
+  return i;
+}
+
+// Show characters START to END (Emacs's count) of page PAGE's text, as
+// a SyncTeX line is shown.  Within an item, letters are taken to be of
+// equal width: near enough to mark a word.
+async function mark(page, start, end) {
+  if (!front.doc) return;
+  const pages = await pageTextsOf(front);
+  const entry = pages[page - 1];
+  const view = front.viewer.getPageView(page - 1);
+  if (!entry || !view) return;
+  const from = unitIndex(entry.text, start), to = unitIndex(entry.text, end);
+  const [x0, , , y1] = view.viewport.viewBox;
+  const boxes = [];
+  for (const { start: s, item } of entry.items) {
+    const e = s + item.str.length;
+    if (e <= from || s >= to || !item.str.length) continue;
+    const [, , c, d, x, y] = item.transform;
+    const height = item.height || Math.hypot(c, d);
+    const a = (Math.max(from, s) - s) / item.str.length;
+    const b = (Math.min(to, e) - s) / item.str.length;
+    // The band reaches below the baseline, for the descenders.
+    boxes.push({ page, h: x - x0 + a * item.width, v: y1 - y + 0.22 * height,
+                 W: (b - a) * item.width, H: 1.1 * height });
+  }
+  if (!boxes.length) return;
+  remember();
+  sync(boxes, false);
 }
 
 function selection() {
@@ -735,7 +810,7 @@ function theme(colours) {
 
 window.vellum = {
   load, scroll, page, edge, history, zoom, goto, sync, find, findClose, outline, selection, theme,
-  hints, hintsFilter, hintsClear, hintFollow,
+  hints, hintsFilter, hintsClear, hintFollow, pageTexts, mark,
   place: (p) => { front.place = p; reportPlace(); },
   // A place kept in a bookmark or a register: a jump, at the zoom of now.
   jump: (p) => { remember(); front.place = { ...p, scale: null }; reportPlace(); },

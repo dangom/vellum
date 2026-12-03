@@ -18,7 +18,8 @@ Emacs keys and `C-M-v` scrolls it from the source window.
   links in view, to follow one from the keyboard. `l` goes back to where you were; a web address opens
   with `browse-url`, even one that is only plain text in the PDF.
 - **Search, outline, copy.** `C-s`, `imenu` (the PDF's table of contents), and
-  `M-w` on a mouse selection.
+  `M-w` on a mouse selection.  `M-s o` lists the lines matching a regexp, as
+  `occur` does; `M-g n` and `M-g p` go through them in the PDF.
 - **Splits like any buffer.** Each window showing a PDF has its own view,
   with its own place and zoom; keys go to the selected window's.
 - **Places to come back to.** `C-x r m` bookmarks the place, `m` keeps it in
@@ -60,6 +61,7 @@ forward search.
 | `M-g g` | go to a page |
 | `+` `-` `w` `f` `1` | zoom in, out; fit width; fit page; actual size |
 | `C-s` `C-r` | search, and again; `C-g` clears the marks |
+| `M-s o` | list the lines matching a regexp |
 | `o` | outline |
 | `F` | follow a link by its label |
 | `l` `B` `N` | back after a link or a jump; back; forward again |
