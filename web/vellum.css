@@ -160,3 +160,39 @@ html, body {
   background: var(--mark);
   border-radius: 2px;
 }
+
+/* The column of thumbnails, beside the document. */
+:root { --thumbs-width: 148px; }
+#thumbs {
+  position: absolute;
+  top: 0; bottom: 0; left: 0;
+  width: var(--thumbs-width);
+  box-sizing: border-box;
+  padding: 12px 0 24px;
+  overflow-y: auto;
+  overscroll-behavior: none;
+  display: none;
+  background: var(--paper);
+  box-shadow: inset -1px 0 0 var(--rule);
+  z-index: 2;
+}
+body.thumbs-on #thumbs { display: block; }
+body.thumbs-on .stage { left: var(--thumbs-width); }
+.thumb {
+  position: relative;
+  width: 116px;
+  margin: 0 auto 18px;
+  background: #ffffff;
+  box-shadow: 0 0 0 1px var(--rule);
+  cursor: pointer;
+}
+.thumb canvas { display: block; width: 100%; height: 100%; }
+.thumb span {
+  position: absolute;
+  left: 0; right: 0; bottom: -15px;
+  text-align: center;
+  font: 10px/1 -apple-system, sans-serif;
+  color: var(--faded);
+}
+.thumb.current { box-shadow: 0 0 0 2px var(--ink); }
+.thumb.current span { color: var(--ink); font-weight: 600; }

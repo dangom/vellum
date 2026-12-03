@@ -24,6 +24,8 @@ Emacs keys and `C-M-v` scrolls it from the source window.
   window; odd and even pages are each cut to their own text block.
 - **Two pages side by side.** `2` pairs the pages; `C-u 2` sets the first
   alone, as a book opens.
+- **Thumbnails.** `t` opens a column of the pages beside the document, at
+  once however long it is; a click on one goes there.
 - **Splits like any buffer.** Each window showing a PDF has its own view,
   with its own place and zoom; keys go to the selected window's.
 - **A caret, moved as point is.** A click puts a caret in the text (or `v`
@@ -76,6 +78,7 @@ forward search.
 | `M-g g` | go to a page |
 | `+` `-` `w` `f` `1` | zoom in, out; fit width; fit page; actual size |
 | `c` | trim the margins, or show them again |
+| `t` | a column of thumbnails beside the document |
 | `2` | two pages side by side, or one again; `C-u 2` as a book |
 | `C-s` `C-r` | search, and again; `C-g` clears the marks |
 | `M-s o` | list the lines matching a regexp |

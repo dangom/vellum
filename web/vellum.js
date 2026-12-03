@@ -252,6 +252,7 @@ async function load(file, place) {
   for (const p of pending) storageOf(front).setValue(p.key, p.value);
   drawAnnotations();
   if (again) reportUnsaved();
+  buildThumbs();
 
   const meta = await doc.getMetadata().catch(() => null);
   post('loaded', { file, pages: doc.numPages, title: meta?.info?.Title || '', again: !!again });
@@ -560,6 +561,10 @@ addEventListener('resize', () => {
   const wider = innerWidth !== lastWidth, taller = innerHeight !== lastHeight;
   lastWidth = innerWidth;
   lastHeight = innerHeight;
+  refit(wider, taller);
+});
+
+function refit(wider, taller) {
   for (const stage of [front, back]) {
     const v = stage.viewer;
     if (!v.pagesCount) continue;
@@ -574,7 +579,7 @@ addEventListener('resize', () => {
       v.update();
     }
   }
-});
+}
 
 
 // --- SyncTeX -----------------------------------------------------------------
@@ -1286,6 +1291,171 @@ async function saveBytes() {
 function setUser(name) { userName = name || ''; }
 
 
+// --- Thumbnails ------------------------------------------------------------------
+
+// A column of the pages, small, beside the document.  It opens at once:
+// each page is a box of the right shape, drawn only when it scrolls into
+// sight.  A page the document has already painted is drawn by shrinking
+// that painting; any other is rendered small.  After a rebuild the old
+// pictures stay until the new ones are ready.
+
+const strip = document.getElementById('thumbs');
+const THUMB = 116;            // CSS pixels across
+let thumbsOn = false;
+let thumbCells = [];          // [{div, page, drawn: doc|null}]
+let thumbQueue = [];
+let thumbBusy = false;
+const thumbSeen = new IntersectionObserver((entries) => {
+  for (const e of entries) {
+    const cell = thumbCells[Number(e.target.dataset.page) - 1];
+    if (!cell) continue;
+    cell.visible = e.isIntersecting;
+    if (e.isIntersecting && cell.drawn !== front.doc) wantThumb(cell);
+  }
+}, { root: strip, rootMargin: '400px 0px' });
+
+function thumbnails(on) {
+  thumbsOn = !!on;
+  document.body.classList.toggle('thumbs-on', thumbsOn);
+  refit(true, false);
+  if (thumbsOn) buildThumbs();
+  reportPlace();
+}
+
+// Boxes for the pages of the document in front, keeping the pictures of
+// any that were there before.
+function buildThumbs() {
+  if (!thumbsOn || !front.doc) return;
+  const v = front.viewer;
+  const count = v.pagesCount;
+  if (thumbCells.length > count) {
+    for (const cell of thumbCells.splice(count)) { thumbSeen.unobserve(cell.div); cell.div.remove(); }
+  }
+  for (let n = 1; n <= count; n++) {
+    let cell = thumbCells[n - 1];
+    if (!cell) {
+      const div = document.createElement('div');
+      div.className = 'thumb';
+      div.dataset.page = String(n);
+      const label = document.createElement('span');
+      label.textContent = String(n);
+      div.append(label);
+      div.addEventListener('click', () => page(n));
+      strip.append(div);
+      cell = { div, page: n, drawn: null, visible: false };
+      thumbCells.push(cell);
+      thumbSeen.observe(div);
+    }
+    const vp = v.getPageView(n - 1)?.viewport;
+    if (vp) cell.div.style.height = `${Math.round((THUMB * vp.height) / vp.width)}px`;
+    if (cell.drawn && cell.drawn !== front.doc && cell.visible) wantThumb(cell);
+  }
+  markCurrentThumb(true);
+}
+
+function wantThumb(cell) {
+  if (!thumbQueue.includes(cell)) thumbQueue.push(cell);
+  drainThumbs();
+}
+
+// Many at a time: pdf.js paints a page a frame at a time, so drawn one
+// after another each costs a frame; drawn together they share them.
+const THUMBS_AT_ONCE = 8;
+let thumbActive = 0;
+function drainThumbs() {
+  while (thumbActive < THUMBS_AT_ONCE && thumbQueue.length && thumbsOn) {
+    // The ones in sight first.
+    const i = Math.max(0, thumbQueue.findIndex((c) => c.visible));
+    const [cell] = thumbQueue.splice(i, 1);
+    const doc = front.doc;
+    if (!doc || cell.drawn === doc || cell.busy || cell.page > doc.numPages) continue;
+    thumbActive++;
+    cell.busy = true;
+    drawThumb(doc, cell.page).then((canvas) => {
+      if (canvas && doc === front.doc) {
+        cell.div.querySelector('canvas')?.remove();
+        cell.div.prepend(canvas);
+        cell.drawn = doc;
+      }
+    }).finally(() => {
+      cell.busy = false;
+      thumbActive--;
+      if (thumbQueue.length) drainThumbs();
+      else fillThumbsSoon();
+    });
+  }
+}
+
+// With nothing in sight left to draw, the rest are drawn quietly, nearest
+// the page in view first, so a jump down the column finds them ready.  The
+// document's own painting goes first: while it paints, this waits.
+let fillTimer = null;
+function fillThumbsSoon(delay = 4) {
+  if (fillTimer || !thumbsOn) return;
+  fillTimer = setTimeout(() => {
+    fillTimer = null;
+    if (!thumbsOn || !front.doc || thumbQueue.length || thumbActive) return;
+    if (front.viewer._pages?.some((p) => p.renderingState === 1)) { fillThumbsSoon(50); return; }
+    const here = front.viewer.currentPageNumber;
+    const left = thumbCells.filter((c) => c.drawn !== front.doc && !c.busy)
+      .sort((a, b) => Math.abs(a.page - here) - Math.abs(b.page - here));
+    for (const cell of left.slice(0, THUMBS_AT_ONCE)) wantThumb(cell);
+  }, delay);
+}
+
+async function drawThumb(doc, n) {
+  const ratio = devicePixelRatio || 1;
+  const canvas = document.createElement('canvas');
+  const view = front.viewer.getPageView(n - 1);
+  // Shrinking the page the document painted costs next to nothing.
+  if (view?.renderingState === 3 && view.canvas?.width && front.doc === doc) {
+    canvas.width = Math.round(THUMB * ratio);
+    canvas.height = Math.round((canvas.width * view.canvas.height) / view.canvas.width);
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(view.canvas, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  }
+  try {
+    const pdfPage = await doc.getPage(n);
+    const base = pdfPage.getViewport({ scale: 1 });
+    const viewport = pdfPage.getViewport({ scale: (THUMB * ratio) / base.width });
+    canvas.width = Math.round(viewport.width);
+    canvas.height = Math.round(viewport.height);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await pdfPage.render({ canvasContext: ctx, viewport }).promise;
+    return canvas;
+  } catch {
+    return null;
+  }
+}
+
+// The page being read is marked, and kept in sight in the column.
+function markCurrentThumb(center = false) {
+  if (!thumbsOn) return;
+  const n = front.place?.current ?? front.viewer.currentPageNumber;
+  for (const cell of thumbCells) cell.div.classList.toggle('current', cell.page === n);
+  const cell = thumbCells[n - 1];
+  if (!cell) return;
+  const r = cell.div.getBoundingClientRect(), box = strip.getBoundingClientRect();
+  if (center || r.top < box.top || r.bottom > box.bottom) {
+    strip.scrollTop += r.top - box.top - (strip.clientHeight - r.height) / 2;
+  }
+}
+
+for (const stage of [front, back]) {
+  stage.bus.on('pagechanging', () => { if (stage === front) markCurrentThumb(); });
+  // A page the document has just painted makes its picture at once.
+  stage.bus.on('pagerendered', (e) => {
+    if (stage !== front || !thumbsOn) return;
+    const cell = thumbCells[e.pageNumber - 1];
+    if (cell && cell.drawn !== front.doc) wantThumb(cell);
+  });
+}
+
+
 // --- Previews ------------------------------------------------------------------
 
 // A link within the PDF shows where it leads while the pointer rests on it:
@@ -1510,6 +1680,7 @@ window.vellum = {
   hints, hintsFilter, hintsClear, hintFollow, pageTexts, mark, trim, spreads,
   caret, caretStart,
   highlight, annotations, annotationRemove, annotationNote, annotationShow, saveBytes, setUser,
+  thumbnails,
   place: (p) => { front.place = p; reportPlace(); },
   // A place kept in a bookmark or a register: a jump, at the zoom of now.
   jump: (p) => { remember(); front.place = { ...p, scale: null }; reportPlace(); },

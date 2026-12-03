@@ -97,6 +97,10 @@ A stroke of the mouse then makes the region.  Escape takes the caret away."
   "Whether caret mode marks the caret's line, to read by, as with a ruler."
   :type 'boolean)
 
+(defcustom vellum-thumbnails nil
+  "Whether a PDF opens with its pages in a column of thumbnails beside it."
+  :type 'boolean)
+
 (defcustom vellum-highlight-color "#ffe45c"
   "The colour of a new highlight."
   :type 'color)
@@ -142,6 +146,8 @@ A stroke of the mouse then makes the region.  Escape takes the caret away."
   "The text of each page, a vector, as the viewer last gave it.")
 (defvar-local vellum--trim nil
   "Whether this buffer's PDF is shown with its margins trimmed.")
+(defvar-local vellum--thumbs nil
+  "Whether this buffer's PDF shows the column of thumbnails.")
 (defvar-local vellum--spread 'none
   "How this buffer's PDF lays out its pages: none, odd or even.")
 (defvar-local vellum--caret-stale nil
@@ -290,6 +296,7 @@ recently, else the hidden one."
     (vellum--send view "theme" (vellum--colours))
     (vellum--send view "setUser" (or user-full-name ""))
     (when vellum--trim (vellum--send view "trim" t))
+    (when vellum--thumbs (vellum--send view "thumbnails" t))
     (unless (eq vellum--spread 'none) (vellum--send view "spreads" vellum--spread))
     (vellum--load view place)
     view))
@@ -652,6 +659,7 @@ The view may read that file and no other."
   "1" #'vellum-actual-size
   "c" #'vellum-trim-margins
   "2" #'vellum-two-pages
+  "t" #'vellum-thumbnails
   "v" #'vellum-caret-mode
   "A" #'vellum-annotations
   "C-c C-a h" #'vellum-highlight
@@ -702,7 +710,8 @@ key held, goes to the TeX source of that spot.
               imenu-default-goto-function #'vellum--imenu-goto
               imenu-auto-rescan t
               bookmark-make-record-function #'vellum-bookmark-make-record)
-  (setq vellum--trim vellum-trim-margins
+  (setq vellum--thumbs vellum-thumbnails
+        vellum--trim vellum-trim-margins
         vellum--spread vellum-spread)
   (add-hook 'kill-buffer-hook #'vellum--stop nil t)
   (add-hook 'change-major-mode-hook #'vellum--stop nil t)
@@ -853,6 +862,14 @@ With ARG, trim if it is positive, else show them."
                        (> (prefix-numeric-value arg) 0)))
   (vellum--js-all "trim" vellum--trim)
   (message (if vellum--trim "Margins trimmed" "Margins shown")))
+
+(defun vellum-thumbnails (&optional arg)
+  "Show the pages small in a column beside the document, or put it away.
+A click on one goes to it.  With ARG, show them if it is positive."
+  (interactive (list (or current-prefix-arg 'toggle)))
+  (setq vellum--thumbs (if (eq arg 'toggle) (not vellum--thumbs)
+                         (> (prefix-numeric-value arg) 0)))
+  (vellum--js-all "thumbnails" vellum--thumbs))
 
 (defun vellum-two-pages (&optional book)
   "Show pages two side by side, or one to a row again.
