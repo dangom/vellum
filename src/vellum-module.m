@@ -11,6 +11,7 @@
 #import <WebKit/WebKit.h>
 #include <emacs-module.h>
 #include <unistd.h>
+#include <errno.h>
 
 int plugin_is_GPL_compatible;
 
@@ -113,10 +114,15 @@ static NSString *VellumMimeType(NSString *path) {
 @property (strong) VellumWebView *webView;
 @property (strong) VellumSchemeHandler *handler;
 @property int fd;
+@property (strong) dispatch_queue_t writer;
 @end
 
 @implementation VellumView
 
+// A message is written on a queue of its own, in order.  Emacs reads the
+// pipe on the main thread, the thread this is called on: a message longer
+// than the pipe holds, written here, would wait for a reader that is
+// waiting for it.
 - (void)send:(NSDictionary *)message {
   if (self.fd < 0) return;
   NSMutableDictionary *m = [message mutableCopy];
@@ -125,14 +131,25 @@ static NSString *VellumMimeType(NSString *path) {
   if (!json) return;
   NSMutableData *line = [json mutableCopy];
   [line appendBytes:"\n" length:1];
-  const char *bytes = line.bytes;
-  size_t left = line.length;
-  while (left > 0) {
-    ssize_t n = write(self.fd, bytes, left);
-    if (n <= 0) break;
-    bytes += n;
-    left -= (size_t)n;
-  }
+  int fd = self.fd;
+  dispatch_async(self.writer, ^{
+    const char *bytes = line.bytes;
+    size_t left = line.length;
+    while (left > 0) {
+      ssize_t n = write(fd, bytes, left);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      bytes += n;
+      left -= (size_t)n;
+    }
+  });
+}
+
+// The pipe is closed after whatever is still being written to it.
+- (void)closeChannel {
+  int fd = self.fd;
+  self.fd = -1;
+  if (fd >= 0) dispatch_async(self.writer, ^{ close(fd); });
 }
 
 // Only the viewer itself speaks, and not in the module's name: what the
@@ -249,6 +266,7 @@ static emacs_value Fcreate(emacs_env *env, ptrdiff_t nargs, emacs_value *args, v
     VellumView *view = [VellumView new];
     view.ident = ident;
     view.fd = fd;
+    view.writer = dispatch_queue_create("vellum.writer", DISPATCH_QUEUE_SERIAL);
     view.handler = [VellumSchemeHandler new];
     view.handler.assets = assets;
     view.handler.files = [NSMutableSet new];
@@ -271,7 +289,7 @@ static emacs_value Fcreate(emacs_env *env, ptrdiff_t nargs, emacs_value *args, v
     VellumView *old = views[ident];
     if (old) {
       [old.webView removeFromSuperview];
-      if (old.fd >= 0) close(old.fd);
+      [old closeChannel];
     }
     views[ident] = view;
     [view.webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:url]]];
@@ -319,8 +337,7 @@ static emacs_value Fdestroy(emacs_env *env, ptrdiff_t nargs, emacs_value *args, 
     [view.webView.configuration.userContentController
         removeScriptMessageHandlerForName:@"vellum"];
     [view.webView removeFromSuperview];
-    if (view.fd >= 0) close(view.fd);
-    view.fd = -1;
+    [view closeChannel];
     [views removeObjectForKey:ident];
     return Qt(env);
   }
