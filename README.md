@@ -13,7 +13,8 @@ Emacs keys and `C-M-v` scrolls it from the source window.
 - **Recompiles without a flicker.** When the compiler rewrites the PDF, the
   new one is prepared out of sight and swapped in at the same place and zoom.
 - **Links.** A click follows a link: a reference, a citation, an entry in the
-  table of contents. `l` goes back to where you were; a web address opens
+  table of contents.  Resting the pointer on one shows where it leads, so a
+  figure or a reference can be checked without going there. `l` goes back to where you were; a web address opens
   with `browse-url`, even one that is only plain text in the PDF.
 - **Search, outline, copy.** `C-s`, `imenu` (the PDF's table of contents), and
   `M-w` on a mouse selection.

@@ -514,6 +514,145 @@ function selection() {
 }
 
 
+// --- Previews ------------------------------------------------------------------
+
+// A link within the PDF shows where it leads while the pointer rests on it:
+// the target page drawn into a card from a little above the destination,
+// so "Figure 3" or "[12]" can be checked without leaving the page.
+
+const card = document.getElementById('preview');
+let previewFor = null;     // the link section the card is for (or is coming for)
+let previewTimer = null;
+let previewTask = null;
+
+const annotationCache = new WeakMap();
+function annotationsOf(pdfPage) {
+  let found = annotationCache.get(pdfPage);
+  if (!found) {
+    found = pdfPage.getAnnotations().catch(() => []);
+    annotationCache.set(pdfPage, found);
+  }
+  return found;
+}
+
+// The destination of the link SECTION, as a page number and the height on
+// that page (in PDF units, from the bottom) it points at, if it says.
+async function linkTarget(section) {
+  const pageDiv = section.closest('.page');
+  const doc = front.doc;
+  if (!pageDiv || !doc) return null;
+  const view = front.viewer.getPageView(Number(pageDiv.dataset.pageNumber) - 1);
+  if (!view?.pdfPage) return null;
+  const id = section.dataset.annotationId;
+  const annotation = (await annotationsOf(view.pdfPage)).find((a) => a.id === id);
+  if (!annotation?.dest) return null;
+  const dest = typeof annotation.dest === 'string'
+    ? await doc.getDestination(annotation.dest) : annotation.dest;
+  if (!Array.isArray(dest)) return null;
+  const index = typeof dest[0] === 'object' && dest[0] !== null
+    ? await doc.getPageIndex(dest[0]) : dest[0];
+  if (!Number.isInteger(index)) return null;
+  const top = { XYZ: dest[3], FitH: dest[2], FitBH: dest[2], FitR: dest[5] }[dest[1]?.name];
+  return { page: index + 1, top: typeof top === 'number' ? top : null };
+}
+
+// Whether the first line under the height TOP of PDFPAGE is a caption.
+async function startsCaption(pdfPage, top) {
+  const content = await pdfPage.getTextContent().catch(() => null);
+  let first = null;
+  for (const item of content?.items ?? []) {
+    const y = item.transform?.[5];
+    if (!item.str?.trim() || y == null || y > top || y < top - 40) continue;
+    if (!first || y > first.y + 1 || (Math.abs(y - first.y) <= 1 && item.transform[4] < first.x)) {
+      first = { y, x: item.transform[4], str: item.str };
+    }
+  }
+  return !!first && /^\s*(Figure|Fig\.|Table|Tab\.|Listing|Algorithm|Abbildung|Tabelle)\b/i.test(first.str);
+}
+
+function hidePreview() {
+  clearTimeout(previewTimer);
+  previewTimer = null;
+  previewFor = null;
+  previewTask?.cancel();
+  previewTask = null;
+  card.classList.remove('shown');
+}
+
+async function showPreview(section) {
+  const target = await linkTarget(section).catch(() => null);
+  if (previewFor !== section || !target) return;
+  const doc = front.doc;
+  const pdfPage = await doc.getPage(target.page);
+  if (previewFor !== section) return;
+
+  // As wide as the page would be at the current zoom, within the window.
+  const c = front.container;
+  const base = pdfPage.getViewport({ scale: 1 });
+  const width = Math.min(base.width * front.viewer.currentScale, c.clientWidth * 0.92, 900);
+  const scale = width / base.width;
+  const height = Math.min(Math.round(c.clientHeight * 0.4), 360, base.height * scale);
+  const ratio = devicePixelRatio || 1;
+  const viewport = pdfPage.getViewport({ scale: scale * ratio });
+  let from = 0;
+  if (target.top != null) {
+    const [, y] = viewport.convertToViewportPoint(0, target.top);
+    // A float's anchor is at its caption unless hypcap moved it to the top:
+    // when a caption follows the anchor, the float is above it.
+    const above = await startsCaption(pdfPage, target.top);
+    if (previewFor !== section) return;
+    const lead = above ? height * ratio * 0.8 : 24 * ratio;
+    from = Math.max(0, Math.min(y - lead, viewport.height - height * ratio));
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(width * ratio);
+  canvas.height = Math.round(height * ratio);
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
+  previewTask?.cancel();
+  previewTask = pdfPage.render({
+    canvasContext: canvas.getContext('2d'),
+    viewport,
+    transform: [1, 0, 0, 1, 0, -from],
+    annotationMode: pdfjsLib.AnnotationMode.ENABLE,
+  });
+  try {
+    await previewTask.promise;
+  } catch {
+    return;    // cancelled: the pointer moved on
+  }
+  if (previewFor !== section) return;
+  previewTask = null;
+
+  card.replaceChildren(canvas);
+  // Below the link if it fits there, else above; never off the window.
+  const link = section.getBoundingClientRect();
+  const gap = 6;
+  const below = link.bottom + gap + height <= innerHeight || link.top < innerHeight / 2;
+  const top = below ? Math.min(link.bottom + gap, innerHeight - height - 2)
+    : Math.max(2, link.top - gap - height);
+  const left = Math.max(2, Math.min(link.left + link.width / 2 - width / 2, innerWidth - width - 2));
+  card.style.left = `${left}px`;
+  card.style.top = `${top}px`;
+  card.classList.add('shown');
+}
+
+document.addEventListener('mouseover', (e) => {
+  const section = e.target.closest?.('.linkAnnotation');
+  if (section === previewFor) return;
+  hidePreview();
+  if (!section || !section.querySelector('a[href^="#"]')) return;
+  previewFor = section;
+  previewTimer = setTimeout(() => showPreview(section), 300);
+});
+document.addEventListener('mousedown', hidePreview, true);
+document.addEventListener('scroll', hidePreview, { capture: true, passive: true });
+document.addEventListener('wheel', hidePreview, { passive: true });
+document.addEventListener('gesturestart', hidePreview);
+document.addEventListener('mouseleave', hidePreview);
+
+
 // --- Paper ---------------------------------------------------------------------
 
 function theme(colours) {
